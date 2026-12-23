@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ from dspytools.mcp.auth import (
     resolve_headers,
     save_token,
     start_device_flow,
+    write_gateway_config,
 )
 
 
@@ -39,6 +41,18 @@ class TestTokenStorage(unittest.TestCase):
     def test_missing(self):
         with TemporaryDirectory() as td:
             self.assertIsNone(load_token(Path(td) / "nope.json"))
+
+    def test_write_gateway_config(self):
+        with TemporaryDirectory() as td:
+            path = write_gateway_config(
+                "https://mcp.example/mcp", path=Path(td) / "gw.json"
+            )
+            cfg = json.loads(path.read_text())
+            entry = cfg["mcpServers"]["executor"]
+            self.assertEqual(entry["url"], "https://mcp.example/mcp")
+            self.assertEqual(
+                entry["headers"]["Authorization"], "Bearer ${EXECUTOR_TOKEN}"
+            )
 
 
 class TestHeaderResolution(unittest.TestCase):
@@ -206,6 +220,10 @@ class TestDeviceFlow(unittest.TestCase):
             self.assertEqual(token.access_token, "at")
             self.assertTrue(any("UC-123" in line for line in echo))
             self.assertEqual(load_token(store).access_token, "at")
+            gateway = json.loads((store.parent / "gateway-mcp.json").read_text())
+            self.assertEqual(
+                gateway["mcpServers"]["executor"]["url"], "https://mcp.example/mcp"
+            )
 
 
 if __name__ == "__main__":
