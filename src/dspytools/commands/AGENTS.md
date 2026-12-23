@@ -27,7 +27,7 @@ Each file owns its command group. No file-level cross-dependencies — commands 
 
 ### File index
 
-24 command files (alphabetical, 24 Click groups):
+25 command files (alphabetical, 25 Click groups):
 
 | File | Group | Scope |
 |------|-------|-------|

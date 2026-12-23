@@ -1413,6 +1413,62 @@ def tool_holdout_status() -> str:
     return json.dumps(gate.stats, indent=2)
 
 
+def tool_board_add(title: str, plan: str = "", priority: int = 3, parent_id: str | None = None) -> str:
+    """Add a task to the governed task board."""
+    from dspytools.core import board
+
+    return json.dumps(board.add(title, plan=plan, priority=priority, parent_id=parent_id), default=str)
+
+
+def tool_board_list(status: str | None = None, owner: str | None = None) -> str:
+    """List board tasks."""
+    from dspytools.core import board
+
+    return json.dumps(board.list_tasks(status=status, owner=owner), indent=2, default=str)
+
+
+def tool_board_show(task_id: str) -> str:
+    """Show one board task with its ledger."""
+    from dspytools.core import board
+
+    return json.dumps(board.show(task_id), indent=2, default=str)
+
+
+def tool_board_claim(task_id: str) -> str:
+    """Claim a board task for this run."""
+    from dspytools.core import board
+
+    return json.dumps(board.claim(task_id), default=str)
+
+
+def tool_board_note(task_id: str, text: str) -> str:
+    """Append a note to a board task plan."""
+    from dspytools.core import board
+
+    return json.dumps(board.note(task_id, text), default=str)
+
+
+def tool_board_status(task_id: str, status: str) -> str:
+    """Change a board task status."""
+    from dspytools.core import board
+
+    return json.dumps(board.set_status(task_id, status), default=str)
+
+
+def tool_board_next() -> str:
+    """Show the next board task (read-only)."""
+    from dspytools.core import board
+
+    return json.dumps(board.next_task(), default=str)
+
+
+def tool_board_stats() -> str:
+    """Board counts."""
+    from dspytools.core import board
+
+    return json.dumps(board.stats(), default=str)
+
+
 _EXTRA_TOOLS = {
     "list_optimizers": {
         "description": (
@@ -1982,7 +2038,103 @@ _EXTRA_TOOLS = {
         },
         "handler": tool_analysis_cache_invalidate,
     },
-}
+    "board_add": {
+        "description": "Add a task to the governed task board (SQLite ledger)",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "plan": {"type": "string", "default": ""},
+                "priority": {"type": "integer", "default": 3},
+                "parent_id": {"type": "string"},
+            },
+            "required": ["title"],
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "handler": tool_board_add,
+    },
+    "board_list": {
+        "description": "List board tasks",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string"},
+                "owner": {"type": "string"},
+            },
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "handler": tool_board_list,
+    },
+    "board_show": {
+        "description": "Show one board task with its ledger",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "handler": tool_board_show,
+    },
+    "board_claim": {
+        "description": "Claim a board task for this run",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "handler": tool_board_claim,
+    },
+    "board_note": {
+        "description": "Append a note to a board task plan",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "text": {"type": "string"},
+            },
+            "required": ["task_id", "text"],
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "handler": tool_board_note,
+    },
+    "board_status": {
+        "description": "Change a board task status",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "status": {"type": "string"},
+            },
+            "required": ["task_id", "status"],
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "handler": tool_board_status,
+    },
+    "board_next": {
+        "description": "Show the next board task (read-only)",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+            },
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "handler": tool_board_next,
+    },
+    "board_stats": {
+        "description": "Board counts",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+            },
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "handler": tool_board_stats,
+    },}
 
 BUILTIN_TOOLS.update(_EXTRA_TOOLS)
 
