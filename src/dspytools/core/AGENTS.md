@@ -14,7 +14,7 @@ This doc owns all files directly in `src/dspytools/core/` and their contracts. T
 
 ## Local Contracts
 
-### File index (21 source files)
+### File index (24 source files)
 
 | File | Role |
 |------|------|
@@ -27,6 +27,9 @@ This doc owns all files directly in `src/dspytools/core/` and their contracts. T
 | `hotswap.py` | LRU-cached program hot-swap with semantic cache integration |
 | `registry.py` | JSON registry with lineage, idempotency, and module source hashing |
 | `scheduler.py` | Async compile scheduler with ThreadPoolExecutor |
+| `child_runs.py` | Child-run records + thread-safe JSON registry for spawned subagents |
+| `subagents.py` | Bounded parallel child execution (`spawn_many`) over a caller-supplied runner |
+| `hooks.py` | JAZ-style event/effect hook layer: budgets, limits, owner-stop guard, JSONL recording |
 | `output.py` | Run directory management and program persistence |
 | `mlflow_tracker.py` | MLflow experiment tracking (sync + async) |
 | `drift_monitor.py` | Quality drift detection and auto-recompile cascade |
@@ -113,6 +116,31 @@ This doc owns all files directly in `src/dspytools/core/` and their contracts. T
 - `CompileJob` status lifecycle: `queued → running → completed | failed | cancelled`.
 - `get_status(job_id)`, `list_jobs()`, `cancel(job_id)` for job management.
 - Job IDs are prefixed `job_` with 8 hex chars (`uuid.uuid4().hex[:8]`).
+
+### `child_runs.py` — Child-run registry (subagents)
+
+- `ChildRun` dataclass: `id` (`run_<12 hex>`), `parent_id`, `role`, `brief`, `tools`, `status`, `budget_usd`, `spent_usd`, `depth`, timestamps, `result`, `error`. `STATUSES = pending|running|completed|failed|aborted|cancelled`; `TERMINAL_STATUSES` never transition again.
+- `ChildRunRegistry(path=None)` persists every run as one JSON document at `data_dir()/child_runs.json` (env `DSPYTOOLS_DATA_DIR`), guarded by a process lock with atomic `core._io.write_json` writes — parallel children update it safely.
+- `create(...)`, `update(run_id, **fields)` (validates status, refuses terminal transitions, `KeyError` on unknown id), `get`, `all`, `children_of(parent_id)`, `tree(root_id)` (BFS subtree), `cancel(run_id)`.
+- M1 is records only: no hooks, no budget enforcement, no scheduling.
+
+### `subagents.py` — Bounded parallel child execution
+
+- `SpawnTask(brief, role="scout", tools=(), budget_usd=None, max_iters=8)` and `SpawnResult(task_index, run_id, ok, result, error, spent_usd, duration_s)`.
+- `ChildScheduler(runner, registry=None, max_workers=4, default_budget_usd=0.10)`; `spawn_many(tasks, parent_id=None, max_parallel=None, depth=0)` creates one `ChildRun` per task, runs the caller's `runner` on a bounded thread pool, records status/result/spend, isolates failures (one child never kills the fan-out), and returns results in task order.
+- The runner contract is `(SpawnTask, ChildRun) -> str | tuple[str, float]`; actual LLM/agent execution stays in `commands/agent.py` so this module is testable without dspy.
+- Optional `hooks=[...]` and `budget_pool=BudgetPool(...)`: invoke events are dispatched around each child, hook `Abort`s mark the child aborted, and budget exhaustion sets a stop flag so later tasks abort instead of overspending.
+
+### `hooks.py` — Event/effect hook layer (M2)
+
+- Observe vs influence: hooks observe events and influence only by returning effects; an effect at an event that does not accept it raises `InvalidEffectError`.
+- Events (`Event` base, `run_id`/`parent_id`/`depth`/`iteration`/`data`): `InvokeEnter|Exit`, `LLMQueryEnter|Complete`, `ToolCallEnter|Complete`; `ACCEPTS` maps each event to the effects it allows.
+- Effects: `Abort`, `AddMessages`, `BudgetSpend`, `BlackboardWrite`, `ModifyToolResult`. Blackboard writes apply at the event boundary; `AddMessages` is refused with `OwnerStopViolation` while `Blackboard.owner_stop` is active.
+- `Hook` base class with typed handlers (`on_invoke_enter`, ...) plus `on_any`; `dispatch(event, hooks, board)` returns the non-boundary effects.
+- `HookScope(*hooks)` stacks hooks via a `ContextVar` for same-thread nesting (`active_hooks()`); threads do not inherit context, so the scheduler passes hooks explicitly.
+- Built-ins: `BudgetPool` (shared hard-stop budget), `BudgetHook` (spends each completed LM call's cost on a pool - hard stop), `IterationLimit`, `RecursionLimit`, `EventRecorder(path)` (append-only redacted JSONL; plain `json` because `_io` has no append contract), `CallbackHook(fn)` (bridge to stores/exporters), `read_events(path)` (read a recorded JSONL back), `OwnerStop`.
+- DSPy bridge: `translate_dspy_callback(kind, phase, ...)` maps DSPy `on_lm_*`/`on_tool_*` callbacks to `LLMQuery`/`ToolCall` events (metadata only - never prompts or outputs); `DSPyCallbackBridge` dispatches them (an `Abort` raises `AbortedError` into the callback chain); `make_dspy_callback_bridge(...)` returns a real `dspy.utils.callback.BaseCallback`.
+- OTel export: `event_attributes(event)` (flat redacted attributes), `OTelExporter(tracer)` (injected tracer, pairs Enter->Exit spans), `make_otel_exporter(endpoint)` (real OTLP/HTTP tracer; needs the `otel` extra declared in `pyproject.toml`).
 
 ### `output.py` — Run directory management
 

@@ -7,6 +7,7 @@
 
 ## Architecture
 - [Package Map](architecture.md) — module dependency graph, data flow, 103 source files
+- [Subagents](subagents.md) — child fan-out, hooks/effects, observability, eval cases
 - [GFL Pipeline](gfl-pipeline.md) — 4-way comparison, Successive Halving, Speculative Compile
 - [Self-Evolve Engine](self-evolve.md) — Gödel Agent, SPRT validation, Meta Agent Search
 - [MCP Server](mcp-server.md) — 65 tools, 9 resources, 3 prompts, transport
