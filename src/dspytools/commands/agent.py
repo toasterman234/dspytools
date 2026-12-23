@@ -594,6 +594,20 @@ def agent_run(
     else:
         click.echo(f"\n  Answer: {answer}")
     click.echo(f"  Termination: {termination}   Turns: {turns}")
+    # Best-effort memory capture: persist the run so future agent runs can recall it.
+    import os
+
+    from dspytools.memory.manager import get_memory_manager
+
+    try:
+        get_memory_manager().add(
+            content=f"agent run [{name}] Q: {question} -> {answer or '(no answer)'} (termination={termination}, turns={turns})",
+            user_id=os.environ.get("DSPYTOOLS_MEMORY_USER", "ben"),
+            agent_id=name,
+            metadata={"kind": "agent-run", "agent": name, "termination": termination},
+        )
+    except Exception as err:  # memory is best-effort; never fail the command
+        click.echo(f"  Memory capture skipped: {err}", err=True)
 
 
 @agent_cmd.command(name="delete", cls=LLMCommand)
