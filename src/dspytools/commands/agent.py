@@ -29,7 +29,6 @@ from dspytools.config.settings import agents_dir, data_dir
 from dspytools.core._io import read_json, write_json
 from dspytools.core.child_runs import ChildRunRegistry
 from dspytools.core.hooks import (
-    BudgetHook,
     BudgetPool,
     CallbackHook,
     EventRecorder,
@@ -497,11 +496,6 @@ def agent_run(
                     "  --otel-endpoint needs the otel extra: uv sync --extra otel"
                 ) from err
         budget_pool = BudgetPool(child_budget) if child_budget > 0 else None
-        if budget_pool is not None:
-            # spend per LM call through the DSPy bridge; the scheduler's own
-            # per-child spend stays off to avoid double counting, and a budget
-            # exception still stops the fan-out (it surfaces from the runner).
-            hooks.append(BudgetHook(budget_pool))
         scheduler = ChildScheduler(
             _make_child_runner(
                 mcp_config=config.get("mcp_config", ".mcp.json"),
@@ -512,7 +506,7 @@ def agent_run(
             registry,
             max_workers=2,
             hooks=hooks,
-            budget_pool=None,
+            budget_pool=budget_pool,
         )
         selected = [
             *selected,
@@ -541,10 +535,14 @@ def agent_run(
         with _parallel_tools_context(parallel_tools):
             result = agent(question=question)
     except _agent_errors() as err:
+        if subagents:
+            registry.update(root.id, status="failed", error=str(err)[:500])
         raise _agent_failure(err) from err
     answer = getattr(result, "answer", None)
     termination = getattr(result, "termination_reason", "unknown")
     turns = len(getattr(getattr(result, "history", None), "messages", None) or [])
+    if subagents:
+        registry.update(root.id, status="completed", result=(str(answer) if answer else "terminated without answer: " + termination)[:500])
     if answer is None or answer == "":
         click.echo(f"\n  Agent terminated without an answer: {termination}")
     else:
