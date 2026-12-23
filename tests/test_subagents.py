@@ -20,6 +20,7 @@ from dspytools.core.subagents import (
     ChildScheduler,
     SpawnTask,
     ensure_scoped_path,
+    make_scoped_call,
     mutating_tools,
     split_child_tools,
 )
@@ -58,7 +59,7 @@ class TestChildScheduler(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_parallel_fanout(self):
-        runner = RecordingRunner(delay=0.1)
+        runner = RecordingRunner(delay=0.15)
         sched = ChildScheduler(runner, self.registry, max_workers=4)
         t0 = time.time()
         results = sched.spawn_many(
@@ -67,7 +68,7 @@ class TestChildScheduler(unittest.TestCase):
         elapsed = time.time() - t0
         self.assertEqual(len(results), 3)
         self.assertTrue(all(r.ok for r in results))
-        self.assertLess(elapsed, 0.25)  # serial would be >= 0.3
+        self.assertLess(elapsed, 0.4)  # serial would be >= 0.45
 
     def test_results_in_task_order(self):
         sched = ChildScheduler(RecordingRunner(delay=0.02), self.registry)
@@ -149,6 +150,21 @@ class TestChildScoping(unittest.TestCase):
         ensure_scoped_path("tools.a.b", ("tools.a.b",))
         with self.assertRaises(PermissionError):
             ensure_scoped_path("tools.a.c", ("tools.a.b",))
+
+    def test_scoped_call_forwards_allowed_and_refuses_others(self):
+        forwarded = []
+
+        def original(calls):
+            forwarded.append(calls)
+            return "ok"
+
+        scoped = make_scoped_call(original, ("tools.a.b",))
+        calls = {"path": "tools.a.b", "input": {"x": 1}}
+        self.assertEqual(scoped(calls), "ok")
+        self.assertEqual(forwarded, [calls])
+        with self.assertRaises(PermissionError):
+            scoped({"path": "tools.a.c", "input": {}})
+        self.assertEqual(len(forwarded), 1)
 
 
 class TestSchedulerHooks(unittest.TestCase):

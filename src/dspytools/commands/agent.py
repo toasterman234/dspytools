@@ -38,7 +38,7 @@ from dspytools.core.setup import setup_dspy
 from dspytools.core.subagents import (
     ChildScheduler,
     SpawnTask,
-    ensure_scoped_path,
+    make_scoped_call,
     mutating_tools,
     split_child_tools,
 )
@@ -190,16 +190,9 @@ def _make_child_runner(
                 raise RuntimeError(
                     "scoped child tools need the gateway's 'call' tool"
                 )
-            original = meta["call"]
-
-            def call(path: str, input: dict | None = None) -> str:
-                """Call an allowed Executor tool by exact path."""
-                ensure_scoped_path(path, scoped_paths)
-                return original(path=path, input=input or {})
-
             tools.append(
                 dspy.Tool(
-                    call,
+                    make_scoped_call(meta["call"], scoped_paths),
                     name="call",
                     desc=(
                         "Call one of the Executor tools this child may use "
