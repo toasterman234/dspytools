@@ -99,10 +99,12 @@ class MLflowTracker:
                 self.mlflow.set_tracking_uri(f"sqlite:///{db_path}")
 
             # Create or get experiment — a *missing* experiment is recoverable.
+            # get_experiment_by_name returns None (it does not raise) when absent.
             from mlflow.exceptions import MlflowException
 
             try:
-                self.mlflow.get_experiment_by_name(self.experiment_name)
+                if self.mlflow.get_experiment_by_name(self.experiment_name) is None:
+                    self.mlflow.create_experiment(self.experiment_name)
             except MlflowException:
                 self.mlflow.create_experiment(self.experiment_name)
 
