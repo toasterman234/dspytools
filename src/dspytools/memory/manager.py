@@ -127,6 +127,10 @@ class MemoryManager:
         )
 
     def _remember_pending(self, memory_id: str, content: str) -> None:
+        # Keep one entry per memory (a later content wins) and bound the list.
+        self._pending_embedding = [
+            (mid, text) for mid, text in self._pending_embedding if mid != memory_id
+        ]
         self._pending_embedding.append((memory_id, content))
         del self._pending_embedding[:-_MAX_PENDING_EMBEDDINGS]
 
@@ -134,7 +138,8 @@ class MemoryManager:
         """Re-embed memories stored while the embedder was down.
 
         Called only after a successful embedding, so a still-down embedder is
-        never hammered with retries from this path.
+        never hammered with retries from this path. Failures keep the entry
+        pending instead of failing the current add.
         """
         if not self._pending_embedding:
             return
@@ -144,7 +149,15 @@ class MemoryManager:
             if vec is None:
                 remaining.append((memory_id, content))
                 continue
-            self._store_embedding(memory_id, vec)
+            try:
+                self._store_embedding(memory_id, vec)
+            except Exception as err:  # noqa: BLE001 - backfill is best-effort
+                _log.warning(
+                    "memory_backfill_failed",
+                    memory_id=memory_id,
+                    error=f"{type(err).__name__}: {err}"[:300],
+                )
+                remaining.append((memory_id, content))
         self._pending_embedding = remaining
 
     @staticmethod

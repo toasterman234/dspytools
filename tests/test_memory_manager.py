@@ -134,13 +134,16 @@ class _FakeResult:
 class FakeGraph:
     """Records queries; answers dedup, vector and graph-tier reads."""
 
-    def __init__(self, dedup_rows=(), graph_rows=(), vector_rows=()):
+    def __init__(self, dedup_rows=(), graph_rows=(), vector_rows=(), fail_on=None):
         self.queries = []
         self.dedup_rows = list(dedup_rows)
         self.graph_rows = list(graph_rows)
         self.vector_rows = list(vector_rows)
+        self.fail_on = fail_on
 
     def query(self, cypher, params=None):
+        if self.fail_on and self.fail_on in cypher:
+            raise RuntimeError("graph write failed")
         self.queries.append((cypher, params or {}))
         if "MATCH (m:Memory {hash:" in cypher:
             return _FakeResult(self.dedup_rows)
@@ -238,6 +241,15 @@ class TestMemoryCaptureResilience(unittest.TestCase):
             any("REMOVE m.embedding" in query for query, _ in self.m._graph.queries)
         )
         self.assertEqual(len(self.m._pending_embedding), 1)
+
+    def test_backfill_failure_keeps_pending_and_does_not_fail_add(self):
+        self.m._embedder = FakeEmbedder(failures=99)
+        first = self.m.add("first memory")
+        self.m._graph.fail_on = "SET m.embedding"
+        self.m._embedder = FakeEmbedder()
+        out = self.m.add("second memory")  # backfill fails, the add still succeeds
+        self.assertTrue(out["embedded"])
+        self.assertEqual([mid for mid, _ in self.m._pending_embedding], [first["id"]])
 
     def test_search_degrades_to_graph_tier_when_embedder_down(self):
         self.m._graph = FakeGraph(
