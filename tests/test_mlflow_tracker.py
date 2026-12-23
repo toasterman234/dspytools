@@ -40,9 +40,13 @@ class FakeMlflow:
         self.tags: dict = {}
         self.params: dict = {}
         self.metrics: dict = {}
+        self.experiment: str | None = None
 
     def active_run(self):
         return self.active
+
+    def set_experiment(self, name):
+        self.experiment = name
 
     def start_run(self, run_name=None, nested=False):
         return _RunContext(self, run_name, nested)
@@ -96,6 +100,7 @@ class TestLogChildRun(unittest.TestCase):
         run_id = _tracker(fake).log_child_run(_child(), result)
 
         self.assertEqual(run_id, "mlflow-run-1")
+        self.assertEqual(fake.experiment, "dspytools")
         self.assertEqual(fake.started, [("subagent_scout_run_abc123", False)])
         self.assertEqual(fake.tags["dspytools.child_run_id"], "run_abc123")
         self.assertEqual(fake.tags["dspytools.parent_id"], "run_root")

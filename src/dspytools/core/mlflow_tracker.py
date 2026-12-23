@@ -286,6 +286,7 @@ class MLflowTracker:
         child_id = str(data.get("id") or "unknown")
         status = str(data.get("status") or "unknown")
         nested = self.mlflow.active_run() is not None
+        self.mlflow.set_experiment(self.experiment_name)
         with self.mlflow.start_run(
             run_name=f"subagent_{data.get('role') or 'child'}_{child_id}",
             nested=nested,
