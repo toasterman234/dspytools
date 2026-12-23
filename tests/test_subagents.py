@@ -16,7 +16,13 @@ from dspytools.core.hooks import (
     EventRecorder,
     Hook,
 )
-from dspytools.core.subagents import ChildScheduler, SpawnTask, mutating_tools
+from dspytools.core.subagents import (
+    ChildScheduler,
+    SpawnTask,
+    ensure_scoped_path,
+    mutating_tools,
+    split_child_tools,
+)
 
 
 class RecordingRunner:
@@ -117,6 +123,32 @@ class TestWritePolicy(unittest.TestCase):
             mutating_tools(("read", "write_file", "exec_command")),
             ("write_file", "exec_command"),
         )
+
+
+class TestChildScoping(unittest.TestCase):
+    def test_split_meta_and_paths(self):
+        metas, paths = split_child_tools(
+            (
+                "search",
+                "call",
+                'tools["things-3-mac-mini"].things_find_tasks',
+                "tools.weir.webhooks.listWebhooks",
+            ),
+            ("search", "describe", "call", "execute", "resume"),
+        )
+        self.assertEqual(metas, ("search", "call"))
+        self.assertEqual(
+            paths,
+            (
+                'tools["things-3-mac-mini"].things_find_tasks',
+                "tools.weir.webhooks.listWebhooks",
+            ),
+        )
+
+    def test_ensure_scoped_path(self):
+        ensure_scoped_path("tools.a.b", ("tools.a.b",))
+        with self.assertRaises(PermissionError):
+            ensure_scoped_path("tools.a.c", ("tools.a.b",))
 
 
 class TestSchedulerHooks(unittest.TestCase):

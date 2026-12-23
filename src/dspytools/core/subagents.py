@@ -75,6 +75,30 @@ def mutating_tools(names: Sequence[str]) -> tuple[str, ...]:
     )
 
 
+def split_child_tools(
+    names: Sequence[str], meta_names: Sequence[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split child tool names into gateway meta-tools and scoped Executor paths.
+
+    Meta-tools (``search``, ``describe``, ``call``, ``execute`` ...) are
+    matched by name; anything else is treated as an exact Executor tool path
+    the child is allowed to call through the scoped ``call`` wrapper.
+    """
+    meta_set = set(meta_names)
+    metas = tuple(n for n in names if n in meta_set)
+    paths = tuple(n for n in names if n not in meta_set)
+    return metas, paths
+
+
+def ensure_scoped_path(path: str, allowed: Sequence[str]) -> None:
+    """Raise PermissionError when a child tries a path outside its scope."""
+    if path not in allowed:
+        raise PermissionError(
+            f"tool path not allowed for this child: {path}; "
+            f"allowed: {sorted(allowed)}"
+        )
+
+
 @dataclass(frozen=True)
 class SpawnTask:
     """One unit of delegated work."""

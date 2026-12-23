@@ -35,7 +35,13 @@ from dspytools.core.hooks import (
     read_events,
 )
 from dspytools.core.setup import setup_dspy
-from dspytools.core.subagents import ChildScheduler, SpawnTask, mutating_tools
+from dspytools.core.subagents import (
+    ChildScheduler,
+    SpawnTask,
+    ensure_scoped_path,
+    mutating_tools,
+    split_child_tools,
+)
 from dspytools.mcp.loader import load_mcp_tools_sync
 
 # ── BM25 Tool Ranker ──────────────────────────────────────────────────────
@@ -118,6 +124,16 @@ def _default_mcp_config() -> str:
     return str(gateway) if gateway.exists() else ".mcp.json"
 
 
+def _check_child_tool_scope(child_tools: tuple[str, ...]) -> None:
+    """Refuse `execute` together with scoped paths - execute bypasses the scope."""
+    has_paths = any(("[" in n) or ("." in n) for n in child_tools)
+    if has_paths and "execute" in child_tools:
+        raise click.ClickException(
+            "  --child-tool execute cannot be combined with scoped tool paths; "
+            "name the exact Executor paths instead"
+        )
+
+
 def _check_child_write_policy(
     child_tools: tuple[str, ...], *, allow_child_writes: bool
 ) -> tuple[str, ...]:
@@ -166,8 +182,31 @@ def _make_child_runner(
         from dspytools.core.hooks import make_dspy_callback_bridge
 
         _sessions, pool = load_mcp_tools_sync(mcp_config)
-        allowed = set(allowed_tools)
-        tools = [t for t in pool if t.name in allowed]
+        meta = {t.name: t for t in pool}
+        meta_names, scoped_paths = split_child_tools(allowed_tools, tuple(meta))
+        tools = [meta[n] for n in meta_names if n in meta]
+        if scoped_paths:
+            if "call" not in meta:
+                raise RuntimeError(
+                    "scoped child tools need the gateway's 'call' tool"
+                )
+            original = meta["call"]
+
+            def call(path: str, input: dict | None = None) -> str:
+                """Call an allowed Executor tool by exact path."""
+                ensure_scoped_path(path, scoped_paths)
+                return original(path=path, input=input or {})
+
+            tools.append(
+                dspy.Tool(
+                    call,
+                    name="call",
+                    desc=(
+                        "Call one of the Executor tools this child may use "
+                        f"({len(scoped_paths)}): " + ", ".join(scoped_paths[:8])
+                    ),
+                )
+            )
         child = dspy.ReAct(
             "question -> answer",
             tools=tools,
@@ -507,6 +546,7 @@ def agent_run(
         mutating = _check_child_write_policy(
             child_tools, allow_child_writes=allow_child_writes
         )
+        _check_child_tool_scope(child_tools)
         if mutating:
             click.echo(
                 f"  WARNING: children may mutate via {list(mutating)} "
@@ -681,6 +721,7 @@ def agent_spawn(
     mcp_config = mcp_config or _default_mcp_config()
     setup_dspy(model=model)
     _check_child_write_policy(child_tools, allow_child_writes=allow_child_writes)
+    _check_child_tool_scope(child_tools)
     scheduler = ChildScheduler(
         _make_child_runner(
             mcp_config=mcp_config,
