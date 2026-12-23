@@ -52,13 +52,13 @@ Owns the MCP transport layer — both server (accepting inbound agent connection
 
 - Functional smoke test: `dspytools mcp serve --transport stdio` then connect with an MCP client (Claude Desktop, MCP inspector, or an in-process `mcp.ClientSession` via `stdio_client`).
 - Key assertions to re-verify after edits:
-  - `list_tools` returns exactly 65 tools with correct names and descriptions, and no `outputSchema`
+  - `list_tools` returns exactly 73 tools with correct names and descriptions, and no `outputSchema`
   - `list_resources` returns all 8 static resource patterns + per-program entries
   - `read_resource` for any URI returns `ReadResourceContents` (not `ReadResourceResult` or dict) — verified by client-side deserialization
   - `get_prompt` returns `content` as `{"type": "text", "text": "..."}` dict, not a raw string
   - All 3 prompts return valid `PromptMessage` objects with `TextContent` content
   - `call_tool` with an unknown tool returns `tool_not_found`; a handler `ValueError` returns `invalid_request` (never `tool_not_found`)
-- Functional check (verified against a live stdio server): 65 tools, 8 static + N per-program resources, 3 prompts, resource reads and unknown-tool handling all work over `mcp.ClientSession`.
+- Functional check (verified against a live stdio server): 73 tools, 8 static + N per-program resources, 3 prompts, resource reads and unknown-tool handling all work over `mcp.ClientSession`.
 - Regression tests: `uv run --no-sync pytest tests/test_mcp_integrity.py -q` — optimizer-name agreement, startup LM configuration, dispatch classification, spec-params copy + holdout split, `_last_lm_output`, `inspect_history` sink, LoRA unload honesty, memory cache globs, `is_error` raising, pool timeout/session lifetime, failed-server surfacing, HotSwap singleton reuse, `agent_run` adapter/limits/schemas, no fabricated scores, uniform error shape, and the MLflow-free import.
 - Legacy regression tests: `uv run --no-sync pytest tests/test_mcp_tools.py -q` — schema fidelity (descriptions/types/`required`/defaults), identifier sanitization + collision handling, `dspy.RLM` accepting a sanitized tool, `tool_agent_run` structured error on `AdapterParseError`, GEPA teacher requirement, and the `tool python-interpreter` sandbox shutdown.
 

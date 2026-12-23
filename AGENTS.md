@@ -90,7 +90,7 @@ dspytools/
 ├── evolve/    → Self-evolving agent system + harness layers
 ├── graph/     → FalkorDB graph database + RedisVL semantic cache, cache_mojo_bridge, benchmark
 ├── memory/    → FalkorDB-native persistent memory layer
-├── mcp/       → MCP server (65 tools, 8 resources, 3 prompts)
+├── mcp/       → MCP server (73 tools, 8 resources, 3 prompts)
 ├── skills/    → Skills library (BM25 + embedding, bm25_mojo_bridge)
 ├── help/      → Self-optimizing --help
 ├── api/       → FastAPI server
@@ -121,9 +121,9 @@ Root governs the dspytools project — DSPy 3.5.0 examples running on Qwen3.5-9B
 
 | Directory | Scope |
 |-----------|-------|
-| `commands/` | 24 CLI commands (24 groups) |
+| `commands/` | 25 CLI commands (25 groups) |
 | `core/` | Engine: hotswap, LMRegistry, registry, scheduler, MLflow, holdout, retry, cost_tracker, drift_monitor, loaders, metrics, output, _dspy, _io, _embedder, dspy_modules, errors, logging_config |
-| `mcp/` | Unified MCP server, 65 tool handlers (all merged into BUILTIN_TOOLS), session pool |
+| `mcp/` | Unified MCP server, 73 tool handlers (all merged into BUILTIN_TOOLS), session pool |
 | `generate/` | llms.txt generation: RepositoryAnalyzer, SandboxPool, quality scoring |
 | `generators/` | DSPy-native code generators: SignatureGeneratorDSPy, ModuleGeneratorDSPy (compilable ChainOfThought modules) |
 | `gfl/` | GFL pipeline (4-way, Successive Halving, Speculative Compile), 8 paper optimizers, ChallengerSolver, Trace2Skill |
@@ -140,7 +140,7 @@ Root governs the dspytools project — DSPy 3.5.0 examples running on Qwen3.5-9B
 ```bash
 pytest tests/ -q              # 577 hermetic tests, ~85s (DummyLM only; graph tests need `docker compose -f docker-compose.redis.yml up -d`)
 ruff check                     # zero errors required
-dspytools --help               # explore all 24 commands
+dspytools --help               # explore all 25 commands
 dspytools self auto-fix         # inspect and fix drift-degraded programs
 ./scripts/ci-local.sh          # full 5-stage CI pipeline on local GPU
 ./scripts/ci-local.sh --stage 1  # lint + smoke tests only

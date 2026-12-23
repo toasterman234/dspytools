@@ -292,6 +292,12 @@ def trajectories_db_path() -> Path:
     return Path(env) if env else config_dir() / "evolve" / "trajectories.db"
 
 
+def board_db_path() -> Path:
+    """Governed task board DB. Env: DSPYTOOLS_BOARD_DB."""
+    env = os.environ.get("DSPYTOOLS_BOARD_DB")
+    return Path(env) if env else config_dir() / "board" / "board.db"
+
+
 def morphology_path() -> Path:
     """Morphology tracker state. Env: DSPYTOOLS_MORPHOLOGY."""
     env = os.environ.get("DSPYTOOLS_MORPHOLOGY")
