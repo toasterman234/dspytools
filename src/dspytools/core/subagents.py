@@ -99,6 +99,21 @@ def ensure_scoped_path(path: str, allowed: Sequence[str]) -> None:
         )
 
 
+def make_scoped_call(original: Callable[..., Any], allowed: Sequence[str]) -> Callable[..., Any]:
+    """Wrap the gateway ``call`` tool so only ``allowed`` paths can be reached.
+
+    The gateway call tool takes one ``calls`` object: ``{"path": ..., "input": ...}``.
+    """
+
+    def call(calls: dict[str, Any]) -> Any:
+        """Call one of the Executor tools this child is allowed to use."""
+        path = (calls or {}).get("path", "")
+        ensure_scoped_path(path, allowed)
+        return original(calls=calls)
+
+    return call
+
+
 @dataclass(frozen=True)
 class SpawnTask:
     """One unit of delegated work."""
