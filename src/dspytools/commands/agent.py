@@ -169,7 +169,9 @@ def _make_child_runner(
     return runner
 
 
-def _make_spawn_tools(*, scheduler: ChildScheduler, parent_id: str) -> list:
+def _make_spawn_tools(
+    *, scheduler: ChildScheduler, parent_id: str, allow_writes: bool = False
+) -> list:
     """Build the spawn_subagent/spawn_many dspy.Tools for the parent agent."""
     import json as _json
 
@@ -180,6 +182,7 @@ def _make_spawn_tools(*, scheduler: ChildScheduler, parent_id: str) -> list:
         res = scheduler.spawn_many(
             [SpawnTask(brief=brief, role=role, budget_usd=budget_usd)],
             parent_id=parent_id,
+            allow_writes=allow_writes,
         )[0]
         return _json.dumps(
             {"run_id": res.run_id, "ok": res.ok, "result": res.result, "error": res.error}
@@ -199,7 +202,10 @@ def _make_spawn_tools(*, scheduler: ChildScheduler, parent_id: str) -> list:
             for t in raw
         ]
         results = scheduler.spawn_many(
-            parsed, parent_id=parent_id, max_parallel=max_parallel
+            parsed,
+            parent_id=parent_id,
+            max_parallel=max_parallel,
+            allow_writes=allow_writes,
         )
         return _json.dumps(
             [
@@ -383,6 +389,15 @@ def agent_list():
         "(needs the otel extra)"
     ),
 )
+@click.option(
+    "--allow-child-writes",
+    is_flag=True,
+    default=False,
+    help=(
+        "Owner approval for children to load mutating tools named with "
+        "--child-tool (recorded on every child run)"
+    ),
+)
 def agent_run(
     name: str,
     question: str,
@@ -398,6 +413,7 @@ def agent_run(
     record_events: bool,
     trajectory: bool,
     otel_endpoint: str | None,
+    allow_child_writes: bool,
 ):
     """Run an agent with a question.
 
@@ -460,6 +476,20 @@ def agent_run(
         click.echo("  Note: --agent-type react-v2 is an alias of react in DSPy 3.5")
 
     if subagents:
+        from dspytools.core.subagents import mutating_tools
+
+        mutating = mutating_tools(child_tools)
+        if mutating and not allow_child_writes:
+            raise click.ClickException(
+                "  child tools would allow writes ("
+                + ", ".join(mutating)
+                + "); pass --allow-child-writes to approve"
+            )
+        if mutating:
+            click.echo(
+                f"  WARNING: children may mutate via {list(mutating)} "
+                "(owner-approved, recorded on each child run)"
+            )
         registry = ChildRunRegistry()
         root = registry.create(
             parent_id=None,
@@ -510,7 +540,11 @@ def agent_run(
         )
         selected = [
             *selected,
-            *_make_spawn_tools(scheduler=scheduler, parent_id=root.id),
+            *_make_spawn_tools(
+                scheduler=scheduler,
+                parent_id=root.id,
+                allow_writes=allow_child_writes,
+            ),
         ]
         budget_note = f"${child_budget:.2f}" if budget_pool else "unbounded"
         click.echo(
@@ -542,7 +576,11 @@ def agent_run(
     termination = getattr(result, "termination_reason", "unknown")
     turns = len(getattr(getattr(result, "history", None), "messages", None) or [])
     if subagents:
-        registry.update(root.id, status="completed", result=(str(answer) if answer else "terminated without answer: " + termination)[:500])
+        registry.update(
+            root.id,
+            status="completed",
+            result=(str(answer) if answer else f"terminated without answer: {termination}")[:500],
+        )
     if answer is None or answer == "":
         click.echo(f"\n  Agent terminated without an answer: {termination}")
     else:
@@ -577,6 +615,12 @@ def agent_delete(name: str):
 @click.option("--budget", "budget_usd", default=0.10, type=float, help="Recorded budget in USD")
 @click.option("--max-iters", default=8, type=int, help="Max child iterations")
 @click.option("--model", help="LM to use for the child")
+@click.option(
+    "--allow-child-writes",
+    is_flag=True,
+    default=False,
+    help="Owner approval for the child to load mutating tools named with --child-tool",
+)
 def agent_spawn(
     brief: str,
     mcp_config: str,
@@ -585,6 +629,7 @@ def agent_spawn(
     budget_usd: float,
     max_iters: int,
     model: str | None,
+    allow_child_writes: bool,
 ):
     """Run one read-only child agent directly (no parent).
 
@@ -593,6 +638,15 @@ def agent_spawn(
     The run is recorded in the child-run registry (see `agent tree`).
     """
     setup_dspy(model=model)
+    from dspytools.core.subagents import mutating_tools
+
+    mutating = mutating_tools(child_tools)
+    if mutating and not allow_child_writes:
+        raise click.ClickException(
+            "  child tools would allow writes ("
+            + ", ".join(mutating)
+            + "); pass --allow-child-writes to approve"
+        )
     scheduler = ChildScheduler(
         _make_child_runner(
             mcp_config=mcp_config,
@@ -611,7 +665,8 @@ def agent_spawn(
                 budget_usd=budget_usd,
                 max_iters=max_iters,
             )
-        ]
+        ],
+        allow_writes=allow_child_writes,
     )[0]
     if res.ok:
         click.echo(f"\n  Child {res.run_id} ({res.duration_s:.1f}s, ${res.spent_usd:.4f})")

@@ -42,6 +42,38 @@ DEFAULT_MAX_WORKERS = 4
 DEFAULT_BUDGET_USD = 0.10
 _MAX_ERROR_CHARS = 500
 
+#: Tool-name fragments that mark a tool as able to change the world. A child
+#: may only load one of these when the owner explicitly allows child writes.
+MUTATING_TOOL_HINTS = (
+    "write",
+    "edit",
+    "delete",
+    "remove",
+    "exec",
+    "shell",
+    "bash",
+    "run",
+    "create",
+    "update",
+    "patch",
+    "deploy",
+    "send",
+    "post",
+    "put",
+    "push",
+    "upload",
+    "install",
+)
+
+
+def mutating_tools(names: Sequence[str]) -> tuple[str, ...]:
+    """Return the tool names that look able to mutate state (by name hint)."""
+    return tuple(
+        n
+        for n in names
+        if any(hint in n.lower() for hint in MUTATING_TOOL_HINTS)
+    )
+
 
 @dataclass(frozen=True)
 class SpawnTask:
@@ -182,6 +214,7 @@ class ChildScheduler:
         parent_id: str | None = None,
         max_parallel: int | None = None,
         depth: int = 0,
+        allow_writes: bool = False,
     ) -> list[SpawnResult]:
         """Run tasks with bounded concurrency; results are in task order."""
         if not tasks:
@@ -199,6 +232,7 @@ class ChildScheduler:
                     else self._default_budget_usd
                 ),
                 depth=depth,
+                allow_writes=allow_writes,
             )
             for task in tasks
         ]

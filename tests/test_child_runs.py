@@ -70,6 +70,12 @@ class TestChildRunRegistry(unittest.TestCase):
         other = ChildRunRegistry(path=self.path)
         self.assertEqual(other.get(run.id).id, run.id)
 
+    def test_allow_writes_roundtrip(self):
+        run = self.reg.create(parent_id=None, role="worker", brief="b", allow_writes=True)
+        self.assertTrue(self.reg.get(run.id).allow_writes)
+        plain = self.reg.create(parent_id=None, role="worker", brief="b")
+        self.assertFalse(self.reg.get(plain.id).allow_writes)
+
 
 if __name__ == "__main__":
     unittest.main()
