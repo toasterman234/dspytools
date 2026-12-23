@@ -49,6 +49,7 @@ class ChildRun:
     updated_at: float = field(default_factory=time.time)
     result: str | None = None
     error: str | None = None
+    allow_writes: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -85,6 +86,7 @@ class ChildRunRegistry:
         tools: tuple[str, ...] | list[str] = (),
         budget_usd: float = 0.0,
         depth: int = 0,
+        allow_writes: bool = False,
     ) -> ChildRun:
         """Register a new pending child run and return it."""
         run = ChildRun(
@@ -95,6 +97,7 @@ class ChildRunRegistry:
             tools=tuple(tools),
             budget_usd=budget_usd,
             depth=depth,
+            allow_writes=allow_writes,
         )
         with self._lock:
             runs = self._load()

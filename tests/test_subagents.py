@@ -16,7 +16,7 @@ from dspytools.core.hooks import (
     EventRecorder,
     Hook,
 )
-from dspytools.core.subagents import ChildScheduler, SpawnTask
+from dspytools.core.subagents import ChildScheduler, SpawnTask, mutating_tools
 
 
 class RecordingRunner:
@@ -101,6 +101,22 @@ class TestChildScheduler(unittest.TestCase):
     def test_empty(self):
         sched = ChildScheduler(RecordingRunner(), self.registry)
         self.assertEqual(sched.spawn_many([]), [])
+
+    def test_allow_writes_recorded(self):
+        sched = ChildScheduler(RecordingRunner(), self.registry)
+        approved = sched.spawn_many([SpawnTask(brief="b")], allow_writes=True)[0]
+        plain = sched.spawn_many([SpawnTask(brief="b")])[0]
+        self.assertTrue(self.registry.get(approved.run_id).allow_writes)
+        self.assertFalse(self.registry.get(plain.run_id).allow_writes)
+
+
+class TestWritePolicy(unittest.TestCase):
+    def test_mutating_tools_by_hint(self):
+        self.assertEqual(mutating_tools(("read", "search")), ())
+        self.assertEqual(
+            mutating_tools(("read", "write_file", "exec_command")),
+            ("write_file", "exec_command"),
+        )
 
 
 class TestSchedulerHooks(unittest.TestCase):
