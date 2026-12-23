@@ -35,7 +35,7 @@ from dspytools.core.hooks import (
     read_events,
 )
 from dspytools.core.setup import setup_dspy
-from dspytools.core.subagents import ChildScheduler, SpawnTask
+from dspytools.core.subagents import ChildScheduler, SpawnTask, mutating_tools
 from dspytools.mcp.loader import load_mcp_tools_sync
 
 # ── BM25 Tool Ranker ──────────────────────────────────────────────────────
@@ -108,6 +108,20 @@ def _rank_tools(
 
 
 # ── Subagent helpers ──────────────────────────────────────────────────────
+
+
+def _check_child_write_policy(
+    child_tools: tuple[str, ...], *, allow_child_writes: bool
+) -> tuple[str, ...]:
+    """Return the mutating child tools, refusing them unless owner-approved."""
+    mutating = mutating_tools(child_tools)
+    if mutating and not allow_child_writes:
+        raise click.ClickException(
+            "  child tools would allow writes ("
+            + ", ".join(mutating)
+            + "); pass --allow-child-writes to approve"
+        )
+    return mutating
 
 
 def _lm_history_cost(before: int) -> float:
@@ -476,15 +490,9 @@ def agent_run(
         click.echo("  Note: --agent-type react-v2 is an alias of react in DSPy 3.5")
 
     if subagents:
-        from dspytools.core.subagents import mutating_tools
-
-        mutating = mutating_tools(child_tools)
-        if mutating and not allow_child_writes:
-            raise click.ClickException(
-                "  child tools would allow writes ("
-                + ", ".join(mutating)
-                + "); pass --allow-child-writes to approve"
-            )
+        mutating = _check_child_write_policy(
+            child_tools, allow_child_writes=allow_child_writes
+        )
         if mutating:
             click.echo(
                 f"  WARNING: children may mutate via {list(mutating)} "
@@ -586,6 +594,20 @@ def agent_run(
     else:
         click.echo(f"\n  Answer: {answer}")
     click.echo(f"  Termination: {termination}   Turns: {turns}")
+    # Best-effort memory capture: persist the run so future agent runs can recall it.
+    import os
+
+    from dspytools.memory.manager import get_memory_manager
+
+    try:
+        get_memory_manager().add(
+            content=f"agent run [{name}] Q: {question} -> {answer or '(no answer)'} (termination={termination}, turns={turns})",
+            user_id=os.environ.get("DSPYTOOLS_MEMORY_USER", "ben"),
+            agent_id=name,
+            metadata={"kind": "agent-run", "agent": name, "termination": termination},
+        )
+    except Exception as err:  # memory is best-effort; never fail the command
+        click.echo(f"  Memory capture skipped: {err}", err=True)
 
 
 @agent_cmd.command(name="delete", cls=LLMCommand)
@@ -638,15 +660,7 @@ def agent_spawn(
     The run is recorded in the child-run registry (see `agent tree`).
     """
     setup_dspy(model=model)
-    from dspytools.core.subagents import mutating_tools
-
-    mutating = mutating_tools(child_tools)
-    if mutating and not allow_child_writes:
-        raise click.ClickException(
-            "  child tools would allow writes ("
-            + ", ".join(mutating)
-            + "); pass --allow-child-writes to approve"
-        )
+    _check_child_write_policy(child_tools, allow_child_writes=allow_child_writes)
     scheduler = ChildScheduler(
         _make_child_runner(
             mcp_config=mcp_config,
@@ -729,3 +743,28 @@ def agent_trace(run_id: str, as_json: bool):
         click.echo(
             f"{indent}{e.get('event', '?'):<20} {e.get('run_id', '?'):<16}{it}{brief}"
         )
+
+
+@agent_cmd.command(name="login")
+@click.argument("gateway", type=click.Choice(["executor"]))
+@click.option(
+    "--url", default="https://mcp.executor.sh/mcp", help="Gateway MCP endpoint"
+)
+def agent_login(gateway: str, url: str):
+    """Authorize the agent with a tool gateway (OAuth device flow).
+
+    Stores the bearer token at ~/.config/dspytools/executor_token.json (0600).
+    Then point an MCP server entry at the gateway:
+
+    \b
+        {"url": "https://mcp.executor.sh/mcp",
+         "headers": {"Authorization": "Bearer ${EXECUTOR_TOKEN}"}}
+
+    The tools the agent gets are exactly what the owner grants on the
+    gateway side - nothing more.
+    """
+    from dspytools.mcp.auth import login, token_path
+
+    token = login(url)
+    click.echo(f"  Authorized - token stored at {token_path()}")
+    click.echo(f"  Scope: {token.scope}")

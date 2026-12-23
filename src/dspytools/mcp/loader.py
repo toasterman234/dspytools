@@ -38,6 +38,9 @@ else:
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamablehttp_client
+
+from dspytools.mcp.auth import resolve_headers
 
 _log = get_logger(__name__)
 
@@ -184,14 +187,21 @@ class MCPSessionPool:
             taken_names: set[str] = set()
 
             for name, server_cfg in servers.items():
-                server_params = StdioServerParameters(
-                    command=server_cfg["command"],
-                    args=server_cfg.get("args", []),
-                    env={**os.environ, **(server_cfg.get("env", {}))},
-                )
-                cm = stdio_client(server_params)
                 try:
-                    read, write = await cm.__aenter__()
+                    if server_cfg.get("url"):
+                        # remote MCP (e.g. Executor): streamable HTTP + bearer headers
+                        cm = streamablehttp_client(
+                            server_cfg["url"],
+                            headers=resolve_headers(server_cfg.get("headers")) or None,
+                        )
+                    else:
+                        server_params = StdioServerParameters(
+                            command=server_cfg["command"],
+                            args=server_cfg.get("args", []),
+                            env={**os.environ, **(server_cfg.get("env", {}))},
+                        )
+                        cm = stdio_client(server_params)
+                    read, write, *_ = await cm.__aenter__()
                     session = ClientSession(read, write)
                     await session.__aenter__()
                     await session.initialize()
@@ -212,7 +222,10 @@ class MCPSessionPool:
                     cls._cms.append(cm)
                     cls._connected_servers.append(name)
 
-                except (ConnectionError, OSError, TimeoutError, RuntimeError) as e:
+                except Exception as e:  # noqa: BLE001 - one bad server is recorded, not fatal
+                    # Widened from transport errors only: a remote server can
+                    # also fail with an auth error (HTTP 401) that must be
+                    # reported like any other unavailable server.
                     reason = f"{type(e).__name__}: {e}"
                     cls._failed.append({"server": name, "error": reason})
                     _log.error("MCP server [%s] failed to connect (%s)", name, reason)
