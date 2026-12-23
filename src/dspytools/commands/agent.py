@@ -35,7 +35,7 @@ from dspytools.core.hooks import (
     read_events,
 )
 from dspytools.core.setup import setup_dspy
-from dspytools.core.subagents import ChildScheduler, SpawnTask
+from dspytools.core.subagents import ChildScheduler, SpawnTask, mutating_tools
 from dspytools.mcp.loader import load_mcp_tools_sync
 
 # ── BM25 Tool Ranker ──────────────────────────────────────────────────────
@@ -108,6 +108,20 @@ def _rank_tools(
 
 
 # ── Subagent helpers ──────────────────────────────────────────────────────
+
+
+def _check_child_write_policy(
+    child_tools: tuple[str, ...], *, allow_child_writes: bool
+) -> tuple[str, ...]:
+    """Return the mutating child tools, refusing them unless owner-approved."""
+    mutating = mutating_tools(child_tools)
+    if mutating and not allow_child_writes:
+        raise click.ClickException(
+            "  child tools would allow writes ("
+            + ", ".join(mutating)
+            + "); pass --allow-child-writes to approve"
+        )
+    return mutating
 
 
 def _lm_history_cost(before: int) -> float:
@@ -476,15 +490,9 @@ def agent_run(
         click.echo("  Note: --agent-type react-v2 is an alias of react in DSPy 3.5")
 
     if subagents:
-        from dspytools.core.subagents import mutating_tools
-
-        mutating = mutating_tools(child_tools)
-        if mutating and not allow_child_writes:
-            raise click.ClickException(
-                "  child tools would allow writes ("
-                + ", ".join(mutating)
-                + "); pass --allow-child-writes to approve"
-            )
+        mutating = _check_child_write_policy(
+            child_tools, allow_child_writes=allow_child_writes
+        )
         if mutating:
             click.echo(
                 f"  WARNING: children may mutate via {list(mutating)} "
@@ -638,15 +646,7 @@ def agent_spawn(
     The run is recorded in the child-run registry (see `agent tree`).
     """
     setup_dspy(model=model)
-    from dspytools.core.subagents import mutating_tools
-
-    mutating = mutating_tools(child_tools)
-    if mutating and not allow_child_writes:
-        raise click.ClickException(
-            "  child tools would allow writes ("
-            + ", ".join(mutating)
-            + "); pass --allow-child-writes to approve"
-        )
+    _check_child_write_policy(child_tools, allow_child_writes=allow_child_writes)
     scheduler = ChildScheduler(
         _make_child_runner(
             mcp_config=mcp_config,
