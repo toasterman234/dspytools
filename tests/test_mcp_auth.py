@@ -73,16 +73,23 @@ class TestDeviceFlow(unittest.TestCase):
 
     def test_discover(self):
         meta = self._meta()
+        seen = []
 
         def get(url):
+            seen.append(url)
             if url.endswith("/.well-known/oauth-protected-resource/mcp"):
                 return {"authorization_servers": ["https://auth"]}
-            if url.endswith("/.well-known/oauth-authorization-server"):
+            if url == "https://mcp.example/.well-known/oauth-authorization-server":
+                raise RuntimeError("403")  # resource origin may refuse
+            if url == "https://auth/.well-known/oauth-authorization-server":
                 return dict(meta)
             raise AssertionError(url)
 
         got = discover("https://mcp.example/mcp", get=get)
         self.assertEqual(got["token_endpoint"], "https://auth/token")
+        # resource origin first, issuer second
+        self.assertEqual(seen[1], "https://mcp.example/.well-known/oauth-authorization-server")
+        self.assertEqual(seen[2], "https://auth/.well-known/oauth-authorization-server")
 
     def test_register_and_start(self):
         posts = []
@@ -191,6 +198,7 @@ class TestDeviceFlow(unittest.TestCase):
                 "https://mcp.example/mcp",
                 get=get,
                 post=post,
+                post_form_fn=post,
                 sleep=lambda s: None,
                 echo=echo.append,
                 store=store,

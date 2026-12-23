@@ -17,6 +17,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -93,6 +94,21 @@ def urllib_json(method: str, url: str, payload: dict | None = None) -> dict[str,
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", "dspytools-mcp-client/0.1")
+    return _open_json(req)
+
+
+def urllib_form(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Form-encoded POST for OAuth endpoints (RFC 6749/8628 use forms)."""
+    data = urllib.parse.urlencode(payload).encode()
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", "dspytools-mcp-client/0.1")
+    return _open_json(req)
+
+
+def _open_json(req: urllib.request.Request) -> dict[str, Any]:
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - https urls
             return json.loads(resp.read() or b"{}")
@@ -115,6 +131,10 @@ def post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
     return urllib_json("POST", url, payload)
 
 
+def post_form(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return urllib_form(url, payload)
+
+
 # ── discovery + device flow ─────────────────────────────────────────────
 
 
@@ -126,9 +146,22 @@ def discover(mcp_url: str = DEFAULT_MCP_URL, get: JsonGet = get_json) -> dict[st
     servers = resource.get("authorization_servers") or []
     if not servers:
         raise OAuthError("invalid_metadata", "no authorization server advertised")
-    meta = get(servers[0].rstrip("/") + "/.well-known/oauth-authorization-server")
-    meta["_resource"] = resource
-    return meta
+    issuer = servers[0].rstrip("/")
+    # RFC 8414 puts the metadata on the issuer, but Executor serves it on the
+    # MCP host - try the resource origin first, then the issuer.
+    errors: list[str] = []
+    for candidate in (
+        f"{root}/.well-known/oauth-authorization-server",
+        f"{issuer}/.well-known/oauth-authorization-server",
+    ):
+        try:
+            meta = get(candidate)
+        except Exception as err:  # noqa: BLE001 - try the next candidate
+            errors.append(f"{candidate}: {err}")
+            continue
+        meta["_resource"] = resource
+        return meta
+    raise OAuthError("discovery_failed", "; ".join(errors))
 
 
 def register_client(
@@ -154,19 +187,26 @@ def register_client(
 
 
 def start_device_flow(
-    meta: dict[str, Any], client_id: str, post: JsonPost = post_json
+    meta: dict[str, Any],
+    client_id: str,
+    post: JsonPost = post_form,
+    resource: str | None = None,
 ) -> dict[str, Any]:
     endpoint = meta.get("device_authorization_endpoint")
     if not endpoint:
         raise OAuthError("device_flow_not_supported", "no device_authorization_endpoint")
-    return post(endpoint, {"client_id": client_id, "scope": DEFAULT_SCOPE})
+    payload: dict[str, Any] = {"client_id": client_id, "scope": DEFAULT_SCOPE}
+    target = resource or (meta.get("_resource") or {}).get("resource")
+    if target:
+        payload["resource"] = target  # RFC 8707: name the target resource
+    return post(endpoint, payload)
 
 
 def poll_for_token(
     meta: dict[str, Any],
     client_id: str,
     device: dict[str, Any],
-    post: JsonPost = post_json,
+    post: JsonPost = post_form,
     sleep: Sleep = time.sleep,
     clock: Callable[[], float] = time.time,
 ) -> ExecutorToken:
@@ -174,17 +214,18 @@ def poll_for_token(
     token_endpoint = meta["token_endpoint"]
     interval = float(device.get("interval") or 5)
     deadline = clock() + float(device.get("expires_in") or 600) + _POLL_SAFETY_SECONDS
+    resource = (meta.get("_resource") or {}).get("resource")
     while clock() < deadline:
         sleep(interval)
+        payload: dict[str, Any] = {
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": device["device_code"],
+            "client_id": client_id,
+        }
+        if resource:
+            payload["resource"] = resource
         try:
-            resp = post(
-                token_endpoint,
-                {
-                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                    "device_code": device["device_code"],
-                    "client_id": client_id,
-                },
-            )
+            resp = post(token_endpoint, payload)
         except OAuthError as err:
             if err.error == "authorization_pending":
                 continue
@@ -203,7 +244,7 @@ def poll_for_token(
 
 
 def refresh(
-    token: ExecutorToken, post: JsonPost = post_json, clock: Callable[[], float] = time.time
+    token: ExecutorToken, post: JsonPost = post_form, clock: Callable[[], float] = time.time
 ) -> ExecutorToken:
     """Exchange a refresh token for a new access token."""
     if not (token.refresh_token and token.token_endpoint and token.client_id):
@@ -230,17 +271,22 @@ def login(
     mcp_url: str = DEFAULT_MCP_URL,
     get: JsonGet = get_json,
     post: JsonPost = post_json,
+    post_form_fn: JsonPost = post_form,
     sleep: Sleep = time.sleep,
     echo: Callable[[str], None] = print,
     store: Path | None = None,
 ) -> ExecutorToken:
-    """Run the device flow end to end, store the token, return it."""
+    """Run the device flow end to end, store the token, return it.
+
+    ``post`` is the JSON transport (client registration); ``post_form_fn`` is
+    the form-encoded transport (device authorization, token polling).
+    """
     meta = discover(mcp_url, get=get)
     client_id = register_client(meta, post=post)
-    device = start_device_flow(meta, client_id, post=post)
+    device = start_device_flow(meta, client_id, post=post_form_fn)
     url = device.get("verification_uri_complete") or device.get("verification_uri")
     echo(f"Open {url} and approve code {device.get('user_code', '')}")
-    token = poll_for_token(meta, client_id, device, post=post, sleep=sleep)
+    token = poll_for_token(meta, client_id, device, post=post_form_fn, sleep=sleep)
     save_token(token, path=store)
     return token
 
