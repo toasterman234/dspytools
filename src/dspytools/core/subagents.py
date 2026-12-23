@@ -1,0 +1,223 @@
+"""Bounded parallel child-agent execution (M1).
+
+Pure orchestration: the child execution itself is a ``runner`` callable
+supplied by the caller (``commands/agent.py`` builds a read-only ReAct
+runner). This module owns the scheduler contract - bounded fan-out, child
+records, status transitions, cost logging - and nothing about LLMs, so it
+is fully testable without dspy.
+
+The runner signature is::
+
+    runner(task: SpawnTask, run: ChildRun) -> str | tuple[str, float]
+
+returning either the child answer or ``(answer, spent_usd)``. Exceptions are
+recorded on the child record and returned as failed results; they never kill
+the fan-out.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+from dspytools.core.child_runs import ChildRun, ChildRunRegistry
+from dspytools.core.hooks import (
+    Abort,
+    Blackboard,
+    BudgetExceededError,
+    BudgetPool,
+    Hook,
+    InvokeEnter,
+    InvokeExit,
+    dispatch,
+)
+from dspytools.core.logging_config import get_logger
+
+_log = get_logger(__name__)
+
+DEFAULT_MAX_WORKERS = 4
+DEFAULT_BUDGET_USD = 0.10
+_MAX_ERROR_CHARS = 500
+
+
+@dataclass(frozen=True)
+class SpawnTask:
+    """One unit of delegated work."""
+
+    brief: str
+    role: str = "scout"
+    tools: tuple[str, ...] = ()
+    budget_usd: float | None = None
+    max_iters: int = 8
+
+
+@dataclass(frozen=True)
+class SpawnResult:
+    """Outcome of one spawned child (always returned, success or not)."""
+
+    task_index: int
+    run_id: str | None
+    ok: bool
+    result: str | None = None
+    error: str | None = None
+    spent_usd: float = 0.0
+    duration_s: float = 0.0
+
+
+#: runner(task, run) -> str | tuple[str, float]
+Runner = Callable[[SpawnTask, ChildRun], Any]
+
+
+class _AbortedError(RuntimeError):
+    """Internal: a hook aborted the child."""
+
+
+class ChildScheduler:
+    """Runs SpawnTasks on a bounded thread pool and records every child."""
+
+    def __init__(
+        self,
+        runner: Runner,
+        registry: ChildRunRegistry | None = None,
+        *,
+        max_workers: int = DEFAULT_MAX_WORKERS,
+        default_budget_usd: float = DEFAULT_BUDGET_USD,
+        hooks: Sequence[Hook] = (),
+        budget_pool: BudgetPool | None = None,
+    ):
+        self._runner = runner
+        self._registry = registry or ChildRunRegistry()
+        self._max_workers = max(1, max_workers)
+        self._default_budget_usd = default_budget_usd
+        self._hooks = tuple(hooks)
+        self._budget = budget_pool
+        self._board = Blackboard()
+        self._budget_stop = threading.Event()
+
+    # ── internal ──────────────────────────────────────────────────────────
+    def _run_one(self, index: int, task: SpawnTask, run: ChildRun) -> SpawnResult:
+        started = time.time()
+        if self._budget_stop.is_set():
+            self._registry.update(run.id, status="aborted", error="budget exhausted")
+            return SpawnResult(
+                task_index=index, run_id=run.id, ok=False, error="budget exhausted"
+            )
+        self._registry.update(run.id, status="running")
+        try:
+            for eff in dispatch(
+                InvokeEnter(
+                    run.id,
+                    run.parent_id,
+                    run.depth,
+                    data={"role": run.role, "brief": run.brief[:200]},
+                ),
+                self._hooks,
+                self._board,
+            ):
+                if isinstance(eff, Abort):
+                    raise _AbortedError(eff.error)
+            raw = self._runner(task, run)
+            if isinstance(raw, tuple):
+                answer, spent = raw[0], float(raw[1] or 0.0)
+            else:
+                answer, spent = raw, 0.0
+            if self._budget is not None:
+                self._budget.spend(spent)
+            dispatch(
+                InvokeExit(run.id, run.parent_id, run.depth), self._hooks, self._board
+            )
+            self._registry.update(
+                run.id,
+                status="completed",
+                result=str(answer)[:2000],
+                spent_usd=spent,
+            )
+            return SpawnResult(
+                task_index=index,
+                run_id=run.id,
+                ok=True,
+                result=str(answer),
+                spent_usd=spent,
+                duration_s=time.time() - started,
+            )
+        except _AbortedError as err:
+            self._registry.update(run.id, status="aborted", error=str(err))
+            return SpawnResult(
+                task_index=index,
+                run_id=run.id,
+                ok=False,
+                error=str(err),
+                duration_s=time.time() - started,
+            )
+        except BudgetExceededError as err:
+            self._budget_stop.set()
+            self._registry.update(run.id, status="failed", error=str(err))
+            return SpawnResult(
+                task_index=index,
+                run_id=run.id,
+                ok=False,
+                error=str(err),
+                duration_s=time.time() - started,
+            )
+        except Exception as err:  # noqa: BLE001 - one child must not kill the fan-out
+            error = f"{type(err).__name__}: {err}"[:_MAX_ERROR_CHARS]
+            self._registry.update(run.id, status="failed", error=error)
+            _log.warning("child_run_failed", run_id=run.id, error=error)
+            return SpawnResult(
+                task_index=index,
+                run_id=run.id,
+                ok=False,
+                error=error,
+                duration_s=time.time() - started,
+            )
+
+    # ── public ───────────────────────────────────────────────────────────
+    def spawn_many(
+        self,
+        tasks: Sequence[SpawnTask],
+        *,
+        parent_id: str | None = None,
+        max_parallel: int | None = None,
+        depth: int = 0,
+    ) -> list[SpawnResult]:
+        """Run tasks with bounded concurrency; results are in task order."""
+        if not tasks:
+            return []
+        workers = max(1, min(max_parallel or self._max_workers, len(tasks)))
+        runs = [
+            self._registry.create(
+                parent_id=parent_id,
+                role=task.role,
+                brief=task.brief,
+                tools=task.tools,
+                budget_usd=(
+                    task.budget_usd
+                    if task.budget_usd is not None
+                    else self._default_budget_usd
+                ),
+                depth=depth,
+            )
+            for task in tasks
+        ]
+        results: list[SpawnResult | None] = [None] * len(tasks)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(self._run_one, i, task, runs[i]): i
+                for i, task in enumerate(tasks)
+            }
+            for future in futures:
+                i = futures[future]
+                results[i] = future.result()
+        done = [r for r in results if r is not None]
+        _log.info(
+            "spawn_many_done",
+            tasks=len(tasks),
+            workers=workers,
+            ok=sum(1 for r in done if r.ok),
+            failed=sum(1 for r in done if not r.ok),
+            spent_usd=round(sum(r.spent_usd for r in done), 6),
+        )
+        return done

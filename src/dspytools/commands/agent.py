@@ -25,9 +25,18 @@ from collections import Counter
 from typing import Any
 
 from dspytools.cli.rich_config import LLMCommand, LLMGroup, click
-from dspytools.config.settings import agents_dir
+from dspytools.config.settings import agents_dir, data_dir
 from dspytools.core._io import read_json, write_json
+from dspytools.core.child_runs import ChildRunRegistry
+from dspytools.core.hooks import (
+    BudgetHook,
+    BudgetPool,
+    CallbackHook,
+    EventRecorder,
+    read_events,
+)
 from dspytools.core.setup import setup_dspy
+from dspytools.core.subagents import ChildScheduler, SpawnTask
 from dspytools.mcp.loader import load_mcp_tools_sync
 
 # ── BM25 Tool Ranker ──────────────────────────────────────────────────────
@@ -97,6 +106,128 @@ def _rank_tools(
 
     scores.sort(key=lambda x: -x[1])
     return scores[:k]
+
+
+# ── Subagent helpers ──────────────────────────────────────────────────────
+
+
+def _lm_history_cost(before: int) -> float:
+    """Approximate cost of LM calls made since `before` (shared-history caveat)."""
+    from dspytools.core._dspy import dspy
+
+    lm = getattr(dspy.settings, "lm", None)
+    entries = list(getattr(lm, "history", []) or [])[before:]
+    total = 0.0
+    for entry in entries:
+        try:
+            total += float(entry.get("cost") or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return total
+
+
+def _make_child_runner(
+    *,
+    mcp_config: str,
+    allowed_tools: tuple[str, ...],
+    max_iters: int,
+    hooks: tuple = (),
+):
+    """Build the read-only child runner used by spawn_subagent/spawn_many.
+
+    Children load only the MCP tools named in `allowed_tools` (default none),
+    so a child cannot mutate anything unless the owner names a tool. The DSPy
+    callback bridge turns the child's LM/tool calls into hook events.
+    """
+
+    def runner(task: SpawnTask, run) -> tuple[str, float]:
+        from dspytools.core._dspy import dspy
+        from dspytools.core.hooks import make_dspy_callback_bridge
+
+        _sessions, pool = load_mcp_tools_sync(mcp_config)
+        allowed = set(allowed_tools)
+        tools = [t for t in pool if t.name in allowed]
+        child = dspy.ReAct(
+            "question -> answer",
+            tools=tools,
+            max_iters=min(task.max_iters, max_iters),
+        )
+        lm = getattr(dspy.settings, "lm", None)
+        before = len(getattr(lm, "history", []) or [])
+        bridge = make_dspy_callback_bridge(run_id=run.id, hooks=hooks)
+        callbacks = [*(getattr(dspy.settings, "callbacks", None) or []), bridge]
+        with dspy.context(callbacks=callbacks):
+            result = child(question=task.brief)
+        spent = _lm_history_cost(before)
+        answer = getattr(result, "answer", None)
+        if answer in (None, ""):
+            raise RuntimeError(
+                "child terminated without an answer: "
+                f"{getattr(result, 'termination_reason', 'unknown')}"
+            )
+        return str(answer), spent
+
+    return runner
+
+
+def _make_spawn_tools(*, scheduler: ChildScheduler, parent_id: str) -> list:
+    """Build the spawn_subagent/spawn_many dspy.Tools for the parent agent."""
+    import json as _json
+
+    from dspytools.core._dspy import dspy
+
+    def spawn_subagent(brief: str, role: str = "scout", budget_usd: float = 0.10) -> str:
+        """Spawn one read-only child agent on an independent brief; returns result JSON."""
+        res = scheduler.spawn_many(
+            [SpawnTask(brief=brief, role=role, budget_usd=budget_usd)],
+            parent_id=parent_id,
+        )[0]
+        return _json.dumps(
+            {"run_id": res.run_id, "ok": res.ok, "result": res.result, "error": res.error}
+        )
+
+    def spawn_many(tasks: str, max_parallel: int = 2) -> str:
+        """Spawn 2-4 read-only children in parallel. tasks: JSON array of {"brief": "..."}."""
+        raw = _json.loads(tasks or "[]")
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("tasks must be a non-empty JSON array of {brief, role?}")
+        parsed = [
+            SpawnTask(
+                brief=str(t["brief"]),
+                role=str(t.get("role", "scout")),
+                budget_usd=float(t.get("budget_usd", 0.10)),
+            )
+            for t in raw
+        ]
+        results = scheduler.spawn_many(
+            parsed, parent_id=parent_id, max_parallel=max_parallel
+        )
+        return _json.dumps(
+            [
+                {"run_id": r.run_id, "ok": r.ok, "result": r.result, "error": r.error}
+                for r in results
+            ]
+        )
+
+    return [
+        dspy.Tool(
+            spawn_subagent,
+            name="spawn_subagent",
+            desc=(
+                "Spawn one read-only child agent on an independent brief; "
+                "verify its result before use"
+            ),
+        ),
+        dspy.Tool(
+            spawn_many,
+            name="spawn_many",
+            desc=(
+                "Spawn 2-4 read-only child agents in parallel for INDEPENDENT "
+                "parts only (JSON array); never for dependent steps or shared "
+                "files; verify results before integrating"
+            ),
+        ),
+    ]
 
 
 # ── CLI Commands ──────────────────────────────────────────────────────────
@@ -209,6 +340,50 @@ def agent_list():
         "required); off by default"
     ),
 )
+@click.option(
+    "--subagents/--no-subagents",
+    default=False,
+    help=(
+        "Give the agent spawn_subagent/spawn_many tools so it can fan out "
+        "independent work to bounded read-only children; off by default"
+    ),
+)
+@click.option(
+    "--child-tool",
+    "child_tools",
+    multiple=True,
+    help=(
+        "MCP tool name a child may use (repeatable). Default: none - children "
+        "are pure reasoning unless named explicitly"
+    ),
+)
+@click.option(
+    "--child-budget",
+    default=0.0,
+    type=float,
+    help=(
+        "Total USD budget shared by all spawned children (0 = unbounded). "
+        "Exhaustion stops further spawns"
+    ),
+)
+@click.option(
+    "--record-events/--no-record-events",
+    default=True,
+    help="Record child hook events as JSONL under the dspytools data dir",
+)
+@click.option(
+    "--trajectory/--no-trajectory",
+    default=False,
+    help="Also record child hook events in the H3 trajectory store",
+)
+@click.option(
+    "--otel-endpoint",
+    default=None,
+    help=(
+        "OTLP/HTTP traces endpoint; exports child hook events as OTel spans "
+        "(needs the otel extra)"
+    ),
+)
 def agent_run(
     name: str,
     question: str,
@@ -218,6 +393,12 @@ def agent_run(
     show_tools: bool,
     agent_type: str,
     parallel_tools: bool,
+    subagents: bool,
+    child_tools: tuple[str, ...],
+    child_budget: float,
+    record_events: bool,
+    trajectory: bool,
+    otel_endpoint: str | None,
 ):
     """Run an agent with a question.
 
@@ -278,6 +459,73 @@ def agent_run(
     # --agent-type values build the same module.
     if agent_type == "react-v2":
         click.echo("  Note: --agent-type react-v2 is an alias of react in DSPy 3.5")
+
+    if subagents:
+        registry = ChildRunRegistry()
+        root = registry.create(
+            parent_id=None,
+            role=config.get("name", name),
+            brief=question,
+        )
+        events_path = data_dir() / f"child_events_{root.id}.jsonl"
+        hooks = [EventRecorder(events_path)] if record_events else []
+        if trajectory:
+            from dspytools.evolve.layers.trajectory import TrajectoryLayer
+
+            hooks.append(
+                CallbackHook(
+                    lambda e: TrajectoryLayer.record(
+                        run_id=e.run_id,
+                        action_name=type(e).__name__,
+                        inputs={"data": e.data},
+                        outputs={},
+                        metadata={
+                            "parent_id": e.parent_id,
+                            "depth": e.depth,
+                            "iteration": e.iteration,
+                        },
+                    )
+                )
+            )
+        if otel_endpoint:
+            from dspytools.core.hooks import make_otel_exporter
+
+            try:
+                hooks.append(make_otel_exporter(otel_endpoint))
+            except ImportError as err:
+                raise click.ClickException(
+                    "  --otel-endpoint needs the otel extra: uv sync --extra otel"
+                ) from err
+        budget_pool = BudgetPool(child_budget) if child_budget > 0 else None
+        if budget_pool is not None:
+            # spend per LM call through the DSPy bridge; the scheduler's own
+            # per-child spend stays off to avoid double counting, and a budget
+            # exception still stops the fan-out (it surfaces from the runner).
+            hooks.append(BudgetHook(budget_pool))
+        scheduler = ChildScheduler(
+            _make_child_runner(
+                mcp_config=config.get("mcp_config", ".mcp.json"),
+                allowed_tools=tuple(child_tools),
+                max_iters=max_iters,
+                hooks=tuple(hooks),
+            ),
+            registry,
+            max_workers=2,
+            hooks=hooks,
+            budget_pool=None,
+        )
+        selected = [
+            *selected,
+            *_make_spawn_tools(scheduler=scheduler, parent_id=root.id),
+        ]
+        budget_note = f"${child_budget:.2f}" if budget_pool else "unbounded"
+        click.echo(
+            f"  Subagent tools enabled - root run {root.id}; child tools: "
+            f"{list(child_tools) or 'none (pure reasoning, read-only)'}; budget {budget_note}"
+        )
+        if record_events:
+            click.echo(f"  Child events: {events_path}")
+
     agent = dspy.ReAct("question -> answer", tools=selected, max_iters=max_iters)
 
     click.echo("  Running agent...")
@@ -316,3 +564,115 @@ def agent_delete(name: str):
     else:
         click.echo(f"  Agent '{name}' not found", err=True)
         raise click.Abort()
+
+
+@agent_cmd.command(name="spawn")
+@click.argument("brief")
+@click.option("--mcp-config", "-c", default=".mcp.json", help="MCP config file path")
+@click.option(
+    "--child-tool",
+    "child_tools",
+    multiple=True,
+    help="MCP tool a child may use (repeatable). Default: none (pure reasoning)",
+)
+@click.option("--role", default="scout", help="Role recorded on the child run")
+@click.option("--budget", "budget_usd", default=0.10, type=float, help="Recorded budget in USD")
+@click.option("--max-iters", default=8, type=int, help="Max child iterations")
+@click.option("--model", help="LM to use for the child")
+def agent_spawn(
+    brief: str,
+    mcp_config: str,
+    child_tools: tuple[str, ...],
+    role: str,
+    budget_usd: float,
+    max_iters: int,
+    model: str | None,
+):
+    """Run one read-only child agent directly (no parent).
+
+    The child loads only the MCP tools named with --child-tool (none by
+    default), so it cannot mutate anything unless you name a mutating tool.
+    The run is recorded in the child-run registry (see `agent tree`).
+    """
+    setup_dspy(model=model)
+    scheduler = ChildScheduler(
+        _make_child_runner(
+            mcp_config=mcp_config,
+            allowed_tools=child_tools,
+            max_iters=max_iters,
+        ),
+        ChildRunRegistry(),
+        max_workers=1,
+    )
+    res = scheduler.spawn_many(
+        [
+            SpawnTask(
+                brief=brief,
+                role=role,
+                tools=child_tools,
+                budget_usd=budget_usd,
+                max_iters=max_iters,
+            )
+        ]
+    )[0]
+    if res.ok:
+        click.echo(f"\n  Child {res.run_id} ({res.duration_s:.1f}s, ${res.spent_usd:.4f})")
+        click.echo(f"  {res.result}")
+    else:
+        click.echo(f"\n  Child {res.run_id} failed: {res.error}", err=True)
+        raise click.Abort()
+
+
+@agent_cmd.command(name="tree")
+@click.argument("run_id", required=False)
+def agent_tree(run_id: str | None):
+    """Show spawned child runs - the tree under RUN_ID, or every recorded run."""
+    registry = ChildRunRegistry()
+    if run_id:
+        try:
+            root = registry.get(run_id)
+        except KeyError as err:
+            raise click.ClickException(f"unknown child run: {run_id}") from err
+        rows = [root, *registry.tree(run_id)]
+    else:
+        rows = sorted(registry.all(), key=lambda r: r.created_at)
+    if not rows:
+        click.echo("  No child runs recorded")
+        return
+    for r in rows:
+        indent = "  " * (r.depth + 1)
+        spent = f"${r.spent_usd:.2f}/${r.budget_usd:.2f}"
+        click.echo(
+            f"{indent}{r.id}  {r.role:<14} {r.status:<10} {spent:<14} {r.brief[:60]}"
+        )
+
+
+@agent_cmd.command(name="trace")
+@click.argument("run_id")
+@click.option("--jsonl", "as_json", is_flag=True, default=False, help="Print raw JSONL records")
+def agent_trace(run_id: str, as_json: bool):
+    """Print the recorded hook events for a root run (see `agent run --subagents`)."""
+    path = data_dir() / f"child_events_{run_id}.jsonl"
+    if not path.exists():
+        click.echo(f"  No event file for {run_id}: {path}", err=True)
+        candidates = sorted(data_dir().glob("child_events_*.jsonl"))
+        if candidates:
+            click.echo("  Recorded runs:", err=True)
+            for c in candidates[-10:]:
+                click.echo(f"    {c.stem.removeprefix('child_events_')}", err=True)
+        raise click.Abort()
+    events = read_events(path)
+    if as_json:
+        import json as _json
+
+        for e in events:
+            click.echo(_json.dumps(e, default=str))
+        return
+    for e in events:
+        indent = "  " * (int(e.get("depth") or 0) + 1)
+        it = f" it={e['iteration']}" if e.get("iteration") else ""
+        brief = (e.get("data") or {}).get("brief", "")
+        brief = f"  {brief[:50]}" if brief else ""
+        click.echo(
+            f"{indent}{e.get('event', '?'):<20} {e.get('run_id', '?'):<16}{it}{brief}"
+        )
