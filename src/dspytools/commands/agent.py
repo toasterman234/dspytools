@@ -729,3 +729,28 @@ def agent_trace(run_id: str, as_json: bool):
         click.echo(
             f"{indent}{e.get('event', '?'):<20} {e.get('run_id', '?'):<16}{it}{brief}"
         )
+
+
+@agent_cmd.command(name="login")
+@click.argument("gateway", type=click.Choice(["executor"]))
+@click.option(
+    "--url", default="https://mcp.executor.sh/mcp", help="Gateway MCP endpoint"
+)
+def agent_login(gateway: str, url: str):
+    """Authorize the agent with a tool gateway (OAuth device flow).
+
+    Stores the bearer token at ~/.config/dspytools/executor_token.json (0600).
+    Then point an MCP server entry at the gateway:
+
+    \b
+        {"url": "https://mcp.executor.sh/mcp",
+         "headers": {"Authorization": "Bearer ${EXECUTOR_TOKEN}"}}
+
+    The tools the agent gets are exactly what the owner grants on the
+    gateway side - nothing more.
+    """
+    from dspytools.mcp.auth import login, token_path
+
+    token = login(url)
+    click.echo(f"  Authorized - token stored at {token_path()}")
+    click.echo(f"  Scope: {token.scope}")

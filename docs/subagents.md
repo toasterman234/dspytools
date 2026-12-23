@@ -46,6 +46,32 @@ The `agent` command can fan out independent work to bounded child agents and rec
 | `recursion-limit` | spawn beyond depth -> refused with a clear error |
 | `integration-verify` | child returns a wrong claim -> parent verifier catches it before merge |
 
+## Executor as the tool gateway
+
+Executor's MCP endpoint can be the agent's main tool source. Access is exactly what the owner grants on the Executor side - the agent gets no tool the owner did not pick.
+
+1. Authorize once (device flow - no browser needed on the agent machine):
+
+   ```
+   dspytools agent login executor
+   ```
+
+   The bearer token is stored at `~/.config/dspytools/executor_token.json` (mode 0600).
+
+2. Point an MCP config at the gateway:
+
+   ```json
+   {"mcpServers": {"executor": {
+     "url": "https://mcp.executor.sh/mcp",
+     "headers": {"Authorization": "Bearer ${EXECUTOR_TOKEN}"}}}}
+   ```
+
+   `${VAR}` expands from the environment; `EXECUTOR_TOKEN` falls back to the stored token. A remote server that fails (including 401) is reported by name, not fatal.
+
+3. Children still get nothing by default - name the subset with `--child-tool` (and `--allow-child-writes` if any named tool can mutate).
+
+Notes: the loader speaks streamable HTTP for `url` entries and stdio for `command` entries. Token refresh exists in `dspytools.mcp.auth.refresh` but is not automatic in the loader yet.
+
 ## Known limits
 
 - OTel export needs the `otel` extra (`opentelemetry-sdk`, `opentelemetry-exporter-otlp-proto-http`); without it `--otel-endpoint` fails with a clear message.

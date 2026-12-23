@@ -6,16 +6,18 @@ Model Context Protocol (MCP) server and tools layer that exposes all dspytools f
 
 ## Ownership
 
-Owns the MCP transport layer — both server (accepting inbound agent connections) and client (connecting to external MCP tool servers like git-mcp). Three source files:
+Owns the MCP transport layer — both server (accepting inbound agent connections) and client (connecting to external MCP tool servers like git-mcp). Four source files:
 
 | File | Role |
 |------|------|
 | `server.py` | Unified MCP server — exposes all dspytools features (built-in tools) over stdio or SSE transport. Uses `list_tools`, `call_tool`, `list_resources`, `read_resource` handlers. `create_mcp_server()` configures DSPy once at startup; `_dispatch()` owns the call-error classification. |
 | `tools.py` | 65 MCP tool handlers with response caching (5s TTL), merged into BUILTIN_TOOLS from a base dict (7) + 3 sub-dicts: _EXTRA_TOOLS (31), _GRAPH_TOOLS (21), _FINAL_TOOLS (6). Covers: programs, signatures, modules, compiled runs, optimizers, skills, self-status, inspect history, evaluate, GFL synthesize, agent, mlflow_status, drift, sandbox, compile, archive search, validate_deploy, challenger_solver, meta_prompt_learn, opsd_purify, cache, LoRA, graph, memory. |
-| `loader.py` | `MCPSessionPool` singleton — manages MCP client sessions to external servers (e.g. git-mcp), config-driven from `.mcp.json`. Converts external MCP tools to `dspy.Tool` via the event-loop-thread-aware `_make_sync_tool()` helper, which uses DSPy's `convert_input_schema_to_tool_args` and sanitizes MCP tool names to valid Python identifiers. |
+| `loader.py` | `MCPSessionPool` singleton — manages MCP client sessions to external servers (e.g. git-mcp), config-driven from `.mcp.json`. Supports stdio servers (`command`) and remote servers (`url` -> streamable HTTP with `${VAR}` header expansion). Converts external MCP tools to `dspy.Tool` via the event-loop-thread-aware `_make_sync_tool()` helper, which uses DSPy's `convert_input_schema_to_tool_args` and sanitizes MCP tool names to valid Python identifiers. |
+| `auth.py` | Executor MCP OAuth: device-code flow (discovery -> dynamic client registration -> device authorization -> token polling), refresh, bearer-token storage at `config_dir()/executor_token.json` (0600), and `${VAR}` header resolution (`EXECUTOR_TOKEN` falls back to the stored token). Network calls are injectable (`get`/`post`/`sleep`) so the flow is testable without the network. |
 
 ## Local Contracts
 
+- **Remote MCP servers**: a `.mcp.json` entry with `url` connects over streamable HTTP (`streamablehttp_client`) instead of stdio; header values expand `${VAR}` from the environment, with `EXECUTOR_TOKEN` resolved from the stored token file (`dspytools agent login executor` runs the device flow). A server that fails to connect (including HTTP 401) is recorded in `failed_servers()` and reported, never fatal.
 - **Unified exposure**: `server.py` exposes `BUILTIN_TOOLS` from `tools.py` as the single entry point for agent interoperability.
 - **Transport duality**: stdio transport for local agents (Claude Desktop, OpenCode); SSE transport for web-based agents. Both activated via `dspytools mcp serve --transport`. Both call `create_mcp_server()`, so both start with a configured DSPy.
 - **Schema surface**: tools declare `description`, `inputSchema` and `annotations` only. `outputSchema` is deliberately **not** declared and **not** forwarded by `handle_list_tools` — results are free-form text, and declaring (but never sending) output schemas only created dead weight. Do not reintroduce the field without emitting it from `handle_list_tools`.
