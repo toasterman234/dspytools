@@ -110,6 +110,14 @@ def _rank_tools(
 # ── Subagent helpers ──────────────────────────────────────────────────────
 
 
+def _default_mcp_config() -> str:
+    """Gateway config when Executor was authorized, else the project .mcp.json."""
+    from dspytools.mcp.auth import gateway_config_path
+
+    gateway = gateway_config_path()
+    return str(gateway) if gateway.exists() else ".mcp.json"
+
+
 def _check_child_write_policy(
     child_tools: tuple[str, ...], *, allow_child_writes: bool
 ) -> tuple[str, ...]:
@@ -265,9 +273,14 @@ def agent_cmd():
     default="question -> answer",
     help="Agent signature (default: 'question -> answer')",
 )
-@click.option("--mcp-config", "-c", default=".mcp.json", help="MCP config file path")
+@click.option(
+    "--mcp-config",
+    "-c",
+    default=None,
+    help="MCP config file path (default: Executor gateway if authorized, else .mcp.json)",
+)
 @click.option("--max-iters", default=10, type=int, help="Max agent iterations")
-def agent_new(name: str, signature: str, mcp_config: str, max_iters: int):
+def agent_new(name: str, signature: str, mcp_config: str | None, max_iters: int):
     """Create a new ReAct agent with MCP tools.
 
     NAME: Agent name (e.g., git-analyzer)
@@ -275,6 +288,7 @@ def agent_new(name: str, signature: str, mcp_config: str, max_iters: int):
     Scans MCP servers (git-mcp, mlflow, etc.) and saves the full tool
     inventory so `agent run` can select the right tools on-the-fly.
     """
+    mcp_config = mcp_config or _default_mcp_config()
     click.echo(f"  Loading MCP tools from {mcp_config}...")
     _sessions, tools = load_mcp_tools_sync(mcp_config)
 
@@ -455,7 +469,7 @@ def agent_run(
 
     # Load full MCP tool pool
     click.echo(f"  Loading MCP tools from {config.get('mcp_config', '.mcp.json')}...")
-    _sessions, tools = load_mcp_tools_sync(config.get("mcp_config", ".mcp.json"))
+    _sessions, tools = load_mcp_tools_sync(    config.get("mcp_config") or _default_mcp_config())
 
     if not tools:
         click.echo("  No MCP tools available. Running without tools.")
@@ -536,7 +550,7 @@ def agent_run(
         budget_pool = BudgetPool(child_budget) if child_budget > 0 else None
         scheduler = ChildScheduler(
             _make_child_runner(
-                mcp_config=config.get("mcp_config", ".mcp.json"),
+                mcp_config=    config.get("mcp_config") or _default_mcp_config(),
                 allowed_tools=tuple(child_tools),
                 max_iters=max_iters,
                 hooks=tuple(hooks),
@@ -626,7 +640,12 @@ def agent_delete(name: str):
 
 @agent_cmd.command(name="spawn")
 @click.argument("brief")
-@click.option("--mcp-config", "-c", default=".mcp.json", help="MCP config file path")
+@click.option(
+    "--mcp-config",
+    "-c",
+    default=None,
+    help="MCP config file path (default: Executor gateway if authorized, else .mcp.json)",
+)
 @click.option(
     "--child-tool",
     "child_tools",
@@ -645,7 +664,7 @@ def agent_delete(name: str):
 )
 def agent_spawn(
     brief: str,
-    mcp_config: str,
+    mcp_config: str | None,
     child_tools: tuple[str, ...],
     role: str,
     budget_usd: float,
@@ -659,6 +678,7 @@ def agent_spawn(
     default), so it cannot mutate anything unless you name a mutating tool.
     The run is recorded in the child-run registry (see `agent tree`).
     """
+    mcp_config = mcp_config or _default_mcp_config()
     setup_dspy(model=model)
     _check_child_write_policy(child_tools, allow_child_writes=allow_child_writes)
     scheduler = ChildScheduler(

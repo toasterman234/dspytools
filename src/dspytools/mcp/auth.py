@@ -69,6 +69,31 @@ def token_path() -> Path:
     return config_dir() / "executor_token.json"
 
 
+#: Ready-to-use MCP config written after a successful login.
+GATEWAY_CONFIG_NAME = "gateway-mcp.json"
+
+
+def gateway_config_path() -> Path:
+    return config_dir() / GATEWAY_CONFIG_NAME
+
+
+def write_gateway_config(url: str = DEFAULT_MCP_URL, path: Path | None = None) -> Path:
+    """Write an MCP config whose Executor entry reads the stored bearer token."""
+    p = path or gateway_config_path()
+    write_json(
+        p,
+        {
+            "mcpServers": {
+                "executor": {
+                    "url": url,
+                    "headers": {"Authorization": "Bearer ${EXECUTOR_TOKEN}"},
+                }
+            }
+        },
+    )
+    return p
+
+
 def load_token(path: Path | None = None) -> ExecutorToken | None:
     p = path or token_path()
     if not p.exists():
@@ -275,6 +300,7 @@ def login(
     sleep: Sleep = time.sleep,
     echo: Callable[[str], None] = print,
     store: Path | None = None,
+    gateway_path: Path | None = None,
 ) -> ExecutorToken:
     """Run the device flow end to end, store the token, return it.
 
@@ -288,6 +314,8 @@ def login(
     echo(f"Open {url} and approve code {device.get('user_code', '')}")
     token = poll_for_token(meta, client_id, device, post=post_form_fn, sleep=sleep)
     save_token(token, path=store)
+    default_gateway = (store.parent / GATEWAY_CONFIG_NAME) if store else None
+    write_gateway_config(mcp_url, path=gateway_path or default_gateway)
     return token
 
 
