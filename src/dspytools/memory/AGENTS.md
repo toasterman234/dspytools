@@ -16,12 +16,12 @@ FalkorDB-native persistent memory layer for dspytools. Provides automatic entity
 ### `manager.py` — MemoryManager
 
 - `MemoryManager()` — singleton via `__new__`, lazy FalkorDB init
-- `add(content, user_id, agent_id, run_id, metadata)` → dict — adds memory with dedup, entity extraction, tagging, and embedding
+- `add(content, user_id, agent_id, run_id, metadata)` → dict — adds memory with dedup, entity extraction, tagging, and embedding; the result carries `embedded: bool`
 - `add_batch(entries, user_id)` → list[dict] — batch add multiple memories (reuses shared embedder)
-- `search(query, user_id, agent_id, limit)` → list[dict] — two-tier search: semantic (FalkorDB native vector index via `db.idx.vector.queryNodes`, O(log N)) + graph (entity/tag traversal)
+- `search(query, user_id, agent_id, limit)` → list[dict] — two-tier search: semantic (FalkorDB native vector index via `db.idx.vector.queryNodes`, O(log N)) + graph (entity/tag traversal). An unavailable embedder skips the semantic tier instead of failing the search.
 - `get_all(user_id, agent_id)` → list[dict] — all memories for user
 - `get(memory_id)` → dict | None — specific memory
-- `update(memory_id, content)` → dict — update content + re-embed
+- `update(memory_id, content)` → dict — update content + re-embed (a stale vector is removed if re-embedding fails)
 - `delete(memory_id)` → dict — delete memory + embeddings
 - `delete_all(user_id, agent_id)` → dict — delete all for user/agent
 - `history(memory_id)` → list[dict] — memory history (current state)
@@ -40,6 +40,14 @@ graph LR
 
 - Content hash (SHA-256 truncated to 16 chars) checked before insert
 - Same content for same user returns existing ID with `deduplicated: true`
+- A dedup hit on an unembedded memory retries the embedding and heals it
+
+### Best-effort embedding (never lose a write)
+
+- `_embed` retries transient embedder failures via `core.retry.call_with_retry` (2 retries, 0.25s base, 2s cap), then returns `None`.
+- A `None` vector stores the memory **without** `Memory.embedding`; two-tier search still finds it through the graph tier.
+- Unembedded `(id, content)` pairs (max 50, process-local) are re-embedded after the next successful embedding; `update` removes a stale vector when the new content cannot be embedded.
+- The embedder singleton is resolved lazily per call, so one failed connection never poisons the process.
 
 ### Two-Tier Search
 

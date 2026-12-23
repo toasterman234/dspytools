@@ -267,6 +267,55 @@ class MLflowTracker:
             rationale=rationale,
         )
 
+    def log_child_run(self, child: Any, result: Any = None) -> str | None:
+        """Log one spawned subagent child run as an MLflow run.
+
+        Args:
+            child: ``core.child_runs.ChildRun`` (or its dict form): identity,
+                parent link, role, tool allowlist, status, budget and spend.
+            result: optional ``core.subagents.SpawnResult`` for duration/output.
+
+        Child runs are nested when a parent MLflow run is active, so an agent
+        run's tree stays together. Returns the MLflow run id, or ``None`` when
+        tracking is disabled.
+        """
+        self._ensure_initialized()
+        if self._disabled:
+            return None
+        data = child.to_dict() if hasattr(child, "to_dict") else dict(child)
+        child_id = str(data.get("id") or "unknown")
+        status = str(data.get("status") or "unknown")
+        nested = self.mlflow.active_run() is not None
+        with self.mlflow.start_run(
+            run_name=f"subagent_{data.get('role') or 'child'}_{child_id}",
+            nested=nested,
+        ) as run:
+            self.mlflow.set_tag("dspytools.child_run_id", child_id)
+            self.mlflow.set_tag("dspytools.parent_id", str(data.get("parent_id") or ""))
+            self.mlflow.set_tag("dspytools.status", status)
+            self.mlflow.set_tag("dspytools.role", str(data.get("role") or ""))
+            self.mlflow.set_tag(
+                "dspytools.allow_writes", str(bool(data.get("allow_writes")))
+            )
+            if data.get("error"):
+                self.mlflow.set_tag("dspytools.error", str(data["error"])[:500])
+            self.mlflow.log_param("role", str(data.get("role") or ""))
+            self.mlflow.log_param("depth", int(data.get("depth") or 0))
+            self.mlflow.log_param("tools", ",".join(data.get("tools") or ()))
+            self.mlflow.log_param("budget_usd", float(data.get("budget_usd") or 0.0))
+            self.mlflow.log_param("brief", str(data.get("brief") or "")[:250])
+            self.mlflow.log_metric("spent_usd", float(data.get("spent_usd") or 0.0))
+            self.mlflow.log_metric("ok", 1.0 if status == "completed" else 0.0)
+            if result is not None:
+                self.mlflow.log_metric(
+                    "duration_s", float(getattr(result, "duration_s", 0.0) or 0.0)
+                )
+                if getattr(result, "ok", False) and getattr(result, "result", None):
+                    self.mlflow.set_tag(
+                        "dspytools.result", str(result.result)[:500]
+                    )
+            return run.info.run_id
+
 
 class MLflowAsyncTracker(MLflowTracker):
     """Async MLflow tracker with background worker queue.
@@ -352,6 +401,11 @@ class MLflowAsyncTracker(MLflowTracker):
     ) -> None:
         """Async version."""
         self._enqueue(super().log_feedback, trace_id, name, value, rationale)
+
+    def log_child_run(self, child: Any, result: Any = None) -> str | None:
+        """Async version: enqueue the child-run log."""
+        self._enqueue(super().log_child_run, child, result)
+        return None
 
     def shutdown(self, wait: bool = True, timeout: float = 5.0):
         """Graceful shutdown: drain queue and stop worker."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import tempfile
 import unittest
@@ -309,6 +310,48 @@ class TestOTelExporter(unittest.TestCase):
         dispatch(LLMQueryComplete("r"), [exporter])
         self.assertEqual(len(tracer.spans), 1)
         self.assertTrue(tracer.spans[0].ended)
+
+
+def _otel_sdk_installed() -> bool:
+    if importlib.util.find_spec("opentelemetry") is None:
+        return False
+    return importlib.util.find_spec("opentelemetry.sdk.trace") is not None
+
+
+@unittest.skipUnless(
+    _otel_sdk_installed(), "otel extra not installed (uv sync --extra otel)"
+)
+class TestOTelExporterRealTracer(unittest.TestCase):
+    """Verify OTelExporter against the real OpenTelemetry SDK, not a fake."""
+
+    def test_real_tracer_records_paired_spans(self):
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+            InMemorySpanExporter,
+        )
+
+        memory = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(memory))
+        try:
+            exporter = OTelExporter(provider.get_tracer("dspytools-test"))
+            dispatch(InvokeEnter("r1", data={"brief": "b"}), [exporter])
+            dispatch(LLMQueryEnter("r1"), [exporter])
+            dispatch(LLMQueryComplete("r1"), [exporter])
+            dispatch(InvokeExit("r1"), [exporter])
+        finally:
+            provider.shutdown()
+
+        spans = memory.get_finished_spans()
+        self.assertEqual(len(spans), 2)
+        by_name = {span.name: span for span in spans}
+        self.assertIn("invoke:r1", by_name)
+        self.assertIn("llm_query:r1", by_name)
+        invoke = by_name["invoke:r1"]
+        self.assertEqual(invoke.attributes["dspytools.run_id"], "r1")
+        # The Exit event's attributes land on the span opened by Enter.
+        self.assertEqual(invoke.attributes["dspytools.event"], "InvokeExit")
 
 
 if __name__ == "__main__":

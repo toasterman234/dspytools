@@ -140,6 +140,8 @@ class SpawnResult:
 
 #: runner(task, run) -> str | tuple[str, float]
 Runner = Callable[[SpawnTask, ChildRun], Any]
+#: observer(child, result) - called once per child in its terminal state.
+ChildObserver = Callable[[ChildRun, "SpawnResult"], None]
 
 
 class _AbortedError(RuntimeError):
@@ -158,6 +160,7 @@ class ChildScheduler:
         default_budget_usd: float = DEFAULT_BUDGET_USD,
         hooks: Sequence[Hook] = (),
         budget_pool: BudgetPool | None = None,
+        on_child_finished: ChildObserver | None = None,
     ):
         self._runner = runner
         self._registry = registry or ChildRunRegistry()
@@ -165,16 +168,37 @@ class ChildScheduler:
         self._default_budget_usd = default_budget_usd
         self._hooks = tuple(hooks)
         self._budget = budget_pool
+        self._on_child_finished = on_child_finished
         self._board = Blackboard()
         self._budget_stop = threading.Event()
 
     # ── internal ──────────────────────────────────────────────────────────
+    def _finished(self, result: SpawnResult) -> SpawnResult:
+        """Notify the optional observer; telemetry never kills the fan-out."""
+        if self._on_child_finished is None or result.run_id is None:
+            return result
+        try:
+            child = self._registry.get(result.run_id)
+            self._on_child_finished(child, result)
+        except Exception as err:  # noqa: BLE001 - observer is best-effort
+            _log.warning(
+                "child_finished_observer_failed",
+                run_id=result.run_id,
+                error=f"{type(err).__name__}: {err}"[:300],
+            )
+        return result
+
     def _run_one(self, index: int, task: SpawnTask, run: ChildRun) -> SpawnResult:
         started = time.time()
         if self._budget_stop.is_set():
             self._registry.update(run.id, status="aborted", error="budget exhausted")
-            return SpawnResult(
-                task_index=index, run_id=run.id, ok=False, error="budget exhausted"
+            return self._finished(
+                SpawnResult(
+                    task_index=index,
+                    run_id=run.id,
+                    ok=False,
+                    error="budget exhausted",
+                )
             )
         self._registry.update(run.id, status="running")
         try:
@@ -206,7 +230,7 @@ class ChildScheduler:
                 result=str(answer)[:2000],
                 spent_usd=spent,
             )
-            return SpawnResult(
+            outcome = SpawnResult(
                 task_index=index,
                 run_id=run.id,
                 ok=True,
@@ -216,7 +240,7 @@ class ChildScheduler:
             )
         except _AbortedError as err:
             self._registry.update(run.id, status="aborted", error=str(err))
-            return SpawnResult(
+            outcome = SpawnResult(
                 task_index=index,
                 run_id=run.id,
                 ok=False,
@@ -226,7 +250,7 @@ class ChildScheduler:
         except BudgetExceededError as err:
             self._budget_stop.set()
             self._registry.update(run.id, status="failed", error=str(err))
-            return SpawnResult(
+            outcome = SpawnResult(
                 task_index=index,
                 run_id=run.id,
                 ok=False,
@@ -237,13 +261,14 @@ class ChildScheduler:
             error = f"{type(err).__name__}: {err}"[:_MAX_ERROR_CHARS]
             self._registry.update(run.id, status="failed", error=error)
             _log.warning("child_run_failed", run_id=run.id, error=error)
-            return SpawnResult(
+            outcome = SpawnResult(
                 task_index=index,
                 run_id=run.id,
                 ok=False,
                 error=error,
                 duration_s=time.time() - started,
             )
+        return self._finished(outcome)
 
     # ── public ───────────────────────────────────────────────────────────
     def spawn_many(

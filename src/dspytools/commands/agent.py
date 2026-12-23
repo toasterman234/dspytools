@@ -134,6 +134,18 @@ def _check_child_tool_scope(child_tools: tuple[str, ...]) -> None:
         )
 
 
+def _child_mlflow_observer():
+    """Return a ChildScheduler observer that logs child runs to MLflow.
+
+    Returns None when tracking is disabled, so fan-out keeps working with
+    ``DSPYTOOLS_MLFLOW=0`` or an unreachable backend.
+    """
+    from dspytools.core.mlflow_tracker import get_tracker
+
+    tracker = get_tracker()
+    return None if tracker.disabled else tracker.log_child_run
+
+
 def _check_child_write_policy(
     child_tools: tuple[str, ...], *, allow_child_writes: bool
 ) -> tuple[str, ...]:
@@ -592,6 +604,7 @@ def agent_run(
             max_workers=2,
             hooks=hooks,
             budget_pool=budget_pool,
+            on_child_finished=_child_mlflow_observer(),
         )
         selected = [
             *selected,
@@ -647,14 +660,21 @@ def agent_run(
     from dspytools.memory.manager import get_memory_manager
 
     try:
-        get_memory_manager().add(
+        captured = get_memory_manager().add(
             content=f"agent run [{name}] Q: {question} -> {answer or '(no answer)'} (termination={termination}, turns={turns})",
             user_id=os.environ.get("DSPYTOOLS_MEMORY_USER", "ben"),
             agent_id=name,
             metadata={"kind": "agent-run", "agent": name, "termination": termination},
         )
     except Exception as err:  # memory is best-effort; never fail the command
-        click.echo(f"  Memory capture skipped: {err}", err=True)
+        click.echo(f"  Memory capture failed: {err}", err=True)
+    else:
+        if captured.get("embedded") is False:
+            click.echo(
+                "  Memory captured without embedding (embedder unavailable) - "
+                "graph search still finds it and it re-embeds on the next add",
+                err=True,
+            )
 
 
 @agent_cmd.command(name="delete", cls=LLMCommand)
@@ -723,6 +743,7 @@ def agent_spawn(
         ),
         ChildRunRegistry(),
         max_workers=1,
+        on_child_finished=_child_mlflow_observer(),
     )
     res = scheduler.spawn_many(
         [

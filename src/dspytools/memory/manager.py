@@ -23,7 +23,21 @@ import numpy as np
 from dspytools.config.settings import embedder_dimension
 from dspytools.core._embedder import get_embedder
 from dspytools.core.errors import ServiceUnavailableError
+from dspytools.core.logging_config import get_logger
+from dspytools.core.retry import call_with_retry
 from dspytools.graph.client import get_graph_client
+
+_log = get_logger(__name__)
+
+#: Embedder retry policy for best-effort memory capture. Under load the
+#: embedding server can briefly refuse connections; a few short retries ride
+#: that out, and a final failure degrades to an unembedded memory instead of
+#: losing the write.
+_EMBED_MAX_RETRIES = 2
+_EMBED_BASE_DELAY = 0.25
+_EMBED_MAX_DELAY = 2.0
+#: Memories kept for re-embedding after the embedder recovers (process-local).
+_MAX_PENDING_EMBEDDINGS = 50
 
 
 class MemoryManager:
@@ -54,23 +68,84 @@ class MemoryManager:
         self._initialized = True
         self._graph = None
         self._embedder = None
+        #: (memory_id, content) stored without a vector while the embedder was
+        #: down; re-embedded on the next successful add.
+        self._pending_embedding: list[tuple[str, str]] = []
 
     def _ensure_init(self) -> None:
-        """Lazy-init graph and embedder clients. Creates vector index."""
+        """Lazy-init graph and embedder clients. Creates vector index.
+
+        The embedder is resolved lazily per call (``_embed``) so one failed
+        connection cannot poison the singleton for the rest of the process.
+        """
         if self._graph is None:
             client = get_graph_client()
-            self._graph = client.graph("memories")
-            self._embedder = get_embedder()
+            graph = client.graph("memories")
             # Create vector index on Memory nodes (idempotent)
             dim = embedder_dimension()
             client.ensure_vector_index("memories", "Memory", "embedding", dim)
+            self._graph = graph
 
     def _embed(self, text: str) -> list[float] | None:
-        """Get embedding vector via shared embedder. Fail-fast on embedder failure."""
-        if self._embedder is None:
-            raise ServiceUnavailableError("memory", "Embedder not initialized")
-        vec = self._embedder(text)
-        return np.array(vec).tolist()
+        """Embed text, or return None when the embedder is unavailable.
+
+        Memory capture is best-effort: transient failures are retried with the
+        shared retry taxonomy, then the caller stores the memory without a
+        vector (graph search still finds it) instead of losing the write.
+        """
+        embedder = self._embedder
+        if embedder is None:
+            try:
+                embedder = self._embedder = get_embedder()
+            except ImportError:
+                raise  # hard dependency: never hide a broken install
+            except Exception as err:  # noqa: BLE001 - degrade, never lose the memory
+                _log.warning("memory_embedder_unavailable", error=str(err)[:300])
+                return None
+        try:
+            vec = call_with_retry(
+                embedder,
+                text,
+                max_retries=_EMBED_MAX_RETRIES,
+                base_delay=_EMBED_BASE_DELAY,
+                max_delay=_EMBED_MAX_DELAY,
+            )
+        except Exception as err:  # noqa: BLE001 - degrade, never lose the memory
+            _log.warning(
+                "memory_embedding_failed",
+                attempts=_EMBED_MAX_RETRIES + 1,
+                error=f"{type(err).__name__}: {err}"[:300],
+            )
+            return None
+        return np.asarray(vec).tolist()
+
+    def _store_embedding(self, memory_id: str, vec: list[float]) -> None:
+        """Attach a vector to an existing memory node (vector index picks it up)."""
+        self._graph.query(
+            "MATCH (m:Memory {id: $id}) SET m.embedding = vecf32($vec)",
+            {"id": memory_id, "vec": vec},
+        )
+
+    def _remember_pending(self, memory_id: str, content: str) -> None:
+        self._pending_embedding.append((memory_id, content))
+        del self._pending_embedding[:-_MAX_PENDING_EMBEDDINGS]
+
+    def _backfill_pending(self) -> None:
+        """Re-embed memories stored while the embedder was down.
+
+        Called only after a successful embedding, so a still-down embedder is
+        never hammered with retries from this path.
+        """
+        if not self._pending_embedding:
+            return
+        remaining: list[tuple[str, str]] = []
+        for memory_id, content in self._pending_embedding:
+            vec = self._embed(content)
+            if vec is None:
+                remaining.append((memory_id, content))
+                continue
+            self._store_embedding(memory_id, vec)
+        self._pending_embedding = remaining
 
     @staticmethod
     def _content_hash(content: str) -> str:
@@ -178,14 +253,25 @@ class MemoryManager:
 
         # Dedup
         dedup = self._graph.query(
-            "MATCH (m:Memory {hash: $hash, user_id: $user_id}) RETURN m.id AS id LIMIT 1",
+            "MATCH (m:Memory {hash: $hash, user_id: $user_id}) "
+            "RETURN m.id AS id, m.embedding IS NULL AS needs_embedding LIMIT 1",
             {"hash": content_hash, "user_id": user_id},
         )
         if dedup.result_set:
+            memory_id, needs_embedding = dedup.result_set[0][0], dedup.result_set[0][1]
+            embedded = not needs_embedding
+            if needs_embedding:
+                # Heal a duplicate stored while the embedder was down.
+                vec = self._embed(content)
+                if vec is not None:
+                    self._store_embedding(memory_id, vec)
+                    embedded = True
+                    self._backfill_pending()
             return {
-                "id": dedup.result_set[0][0],
+                "id": memory_id,
                 "deduplicated": True,
                 "content": content,
+                "embedded": embedded,
             }
 
         memory_id = str(uuid.uuid4())[:12]
@@ -194,6 +280,7 @@ class MemoryManager:
         # Create Memory node with embedding via vecf32()
         vec = self._embed(content)
         if vec is not None:
+            self._backfill_pending()
             self._graph.query(
                 """CREATE (m:Memory {
                     id: $id, content: $content, hash: $hash,
@@ -215,6 +302,7 @@ class MemoryManager:
                 },
             )
         else:
+            self._remember_pending(memory_id, content)
             self._graph.query(
                 """CREATE (m:Memory {
                     id: $id, content: $content, hash: $hash,
@@ -265,6 +353,7 @@ class MemoryManager:
             "id": memory_id,
             "deduplicated": False,
             "content": content,
+            "embedded": vec is not None,
             "entities": [e[0] for e in entities],
             "tags": tags,
         }
@@ -407,13 +496,17 @@ class MemoryManager:
             {"id": memory_id, "content": content, "hash": new_hash, "updated_at": now},
         )
 
-        # Update embedding on the node
+        # Update embedding on the node; a down embedder must not leave the old
+        # content's vector behind (search would return a stale match).
         vec = self._embed(content)
         if vec is not None:
+            self._store_embedding(memory_id, vec)
+            self._backfill_pending()
+        else:
             self._graph.query(
-                "MATCH (m:Memory {id: $id}) SET m.embedding = vecf32($vec)",
-                {"id": memory_id, "vec": vec},
+                "MATCH (m:Memory {id: $id}) REMOVE m.embedding", {"id": memory_id}
             )
+            self._remember_pending(memory_id, content)
 
         # Re-extract entities and tags — delete old edges, link new ones
         self._graph.query(

@@ -130,6 +130,7 @@ This doc owns all files directly in `src/dspytools/core/` and their contracts. T
 - `ChildScheduler(runner, registry=None, max_workers=4, default_budget_usd=0.10)`; `spawn_many(tasks, parent_id=None, max_parallel=None, depth=0)` creates one `ChildRun` per task, runs the caller's `runner` on a bounded thread pool, records status/result/spend, isolates failures (one child never kills the fan-out), and returns results in task order.
 - The runner contract is `(SpawnTask, ChildRun) -> str | tuple[str, float]`; actual LLM/agent execution stays in `commands/agent.py` so this module is testable without dspy.
 - Optional `hooks=[...]` and `budget_pool=BudgetPool(...)`: invoke events are dispatched around each child, hook `Abort`s mark the child aborted, and budget exhaustion sets a stop flag so later tasks abort instead of overspending.
+- Optional `on_child_finished(child, result)` observer runs once per child in its terminal state (after the registry update). It is best-effort: an observer error is logged as `child_finished_observer_failed` and never kills the fan-out. `commands/agent.py` wires `MLflowTracker.log_child_run` here.
 
 ### `hooks.py` — Event/effect hook layer (M2)
 
@@ -156,6 +157,7 @@ This doc owns all files directly in `src/dspytools/core/` and their contracts. T
 - **`log_compile(optimizer, module, score, params, metrics)`** — logs optimizer name, module name, quality score, and extra params/metrics to a dedicated MLflow run. Returns `run_id`, or `None` when tracking is disabled.
 - **`log_gfl_comparison(pipeline_result)`** — logs GFL 4-way comparison results including best optimizer, baseline, improvement, and per-optimizer scores. Returns `None` when tracking is disabled.
 - **`log_feedback(trace_id, name, value, rationale)`** — logs evaluation feedback for a trace via `mlflow.log_feedback()`. Returns `None` when tracking is disabled.
+- **`log_child_run(child, result=None)`** — logs a spawned subagent `ChildRun` (or its dict) as an MLflow run named `subagent_<role>_<run_id>`: parent/status/role/write-policy tags, role/depth/tools/budget/brief params, and spent/ok/duration metrics from the optional `SpawnResult`. Nested when a parent MLflow run is active. Returns the MLflow run id, or `None` when tracking is disabled.
 - **Singleton access**: `get_tracker(async_mode=True)` returns a global `MLflowTracker` or `MLflowAsyncTracker` instance. Defaults to async mode.
 - **Degrade, never block**: tracking is telemetry. The HTTP client is pinned (`MLFLOW_HTTP_REQUEST_TIMEOUT`, `MLFLOW_HTTP_REQUEST_MAX_RETRIES`, `MLFLOW_HTTP_REQUEST_BACKOFF_FACTOR`) before the first call; if the store is unreachable, `_ensure_initialized` logs one `mlflow_unavailable` warning, sets `_disabled`, and every public method becomes a no-op for the rest of the process. `DSPYTOOLS_MLFLOW=0` disables it outright. The only surviving `try/except` besides this is the get → create-experiment recovery and the async worker's `queue.Empty`/`queue.Full` control flow.
 
@@ -165,6 +167,7 @@ This doc owns all files directly in `src/dspytools/core/` and their contracts. T
 - Uses `queue.Queue(maxsize=500)` + single daemon `threading.Thread` to drain log operations.
 - `_enqueue()` puts log tuples `(method, args, kwargs)` on the queue. Falls back to synchronous execution if the queue is full.
 - `log_compile()`, `log_gfl_comparison()`, `log_feedback()` — async overrides that enqueue instead of blocking on HTTP.
+- `log_child_run()` is enqueued too, so the child observer never blocks a child worker on MLflow HTTP.
 - `shutdown(wait=True, timeout=5.0)` — sends `None` sentinel, joins worker, shuts down `ThreadPoolExecutor`.
 - `flush(timeout=3.0)` — drains the queue synchronously and waits for in-flight tasks to complete. Returns `{drained, remaining, timed_out, dropped_total}`. Should be called before process exit to prevent telemetry loss.
 - `stats` property exposes `queue_size`, `dropped`, `running`, `worker_alive`.
@@ -191,6 +194,7 @@ This doc owns all files directly in `src/dspytools/core/` and their contracts. T
 - **Never-retry wins**: `_is_retryable()` checks the never-retry set first, so even a caller who widens `retryable_exceptions=(Exception,)` cannot retry a context-window/auth/billing failure — those can never succeed and only burn money. `LMUnexpectedError` is *not* retried: upstream deliberately excludes it (`is_retryable_lm_error` returns False), since unclassified engine failures carry no evidence they are transient.
 - `retry_after_seconds(exc)` — `DSPyError.__init__` always sets `retry_after` (float seconds or `None`); invalid values (negative, NaN/inf, bools, non-numeric) are ignored. When a hint exists the delay is `min(retry_after, max_delay)`, otherwise `min(base_delay * backoff_factor**attempt, max_delay)`.
 - `retry(max_retries=3, base_delay=2.0, max_delay=60.0, backoff_factor=2.0, retryable_exceptions=None)` — decorator. `None` resolves the default tuple lazily; retries are logged as `retry_attempt`. Non-retryable exceptions are re-raised immediately.
+- `call_with_retry(fn, *args, max_retries=3, base_delay=2.0, ...)` — the same policy for call sites that cannot decorate (e.g. best-effort memory embedding); re-raises non-retryable or exhausted errors so the caller decides how to degrade. Both share `_run_with_retry`.
 - `compile_with_retry(compile_fn, *args, max_retries=3, base_delay=2.0, **kwargs)` — runs a compile call and returns `(result, stats_dict)` with `attempts`, `retries`, `errors`, `total_delay`. Also retries `RuntimeError` (OOM) and honours `retry_after`.
 - Importing this module never imports dspy (the exception types load on first retry call).
 - Used by `commands/compile.py` (3 retries, 2s base delay) and `gfl/pipeline.py` (2 retries, 2s base delay via `@retry` decorator on `_dispatch_optimizer`).

@@ -29,6 +29,7 @@ The `agent` command can fan out independent work to bounded child agents and rec
 ## Records and observability
 
 - Child runs live in `data_dir()/child_runs.json` (registry).
+- MLflow: each child's terminal record is logged as an MLflow run (`subagent_<role>_<id>`, nested when a parent run is active) with role/depth/tools/budget params, `spent_usd`/`duration_s`/`ok` metrics and status/error tags. `DSPYTOOLS_MLFLOW=0` disables it.
 - Hook events: `data_dir()/child_events_<root>.jsonl` (redacted); `--trajectory` mirrors them into the H3 trajectory store; `--otel-endpoint` exports them as OTel spans (needs `uv sync --extra otel`).
 - Hook layer: events (`Invoke`/`LLMQuery`/`ToolCall` x `Enter..Exit`) with validated effects (`Abort`, `AddMessages`, `BudgetSpend`, `BlackboardWrite`, `ModifyToolResult`) - see `src/dspytools/core/hooks.py`. The DSPy callback bridge turns the child's LM and tool calls into `LLMQuery`/`ToolCall` events.
 

@@ -217,5 +217,66 @@ class TestSchedulerHooks(unittest.TestCase):
         self.assertIn("budget", results[2].error)
 
 
+class TestChildObserver(unittest.TestCase):
+    """The terminal-state observer is how telemetry (MLflow) sees child runs."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.registry = ChildRunRegistry(path=Path(self._tmp.name) / "child_runs.json")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_observer_sees_completed_child(self):
+        seen = []
+        sched = ChildScheduler(
+            RecordingRunner(delay=0),
+            self.registry,
+            on_child_finished=lambda child, res: seen.append((child, res)),
+        )
+        results = sched.spawn_many([SpawnTask(brief="a", role="scout")])
+
+        self.assertEqual(len(seen), 1)
+        child, res = seen[0]
+        self.assertEqual(child.id, results[0].run_id)
+        self.assertEqual(child.status, "completed")
+        self.assertEqual(child.role, "scout")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.spent_usd, 0.01)
+
+    def test_observer_sees_failed_child(self):
+        seen = []
+
+        def failing(task, run):
+            raise RuntimeError("child exploded")
+
+        sched = ChildScheduler(
+            failing,
+            self.registry,
+            on_child_finished=lambda child, res: seen.append((child, res)),
+        )
+        results = sched.spawn_many([SpawnTask(brief="a")])
+
+        self.assertEqual(len(seen), 1)
+        child, res = seen[0]
+        self.assertEqual(child.status, "failed")
+        self.assertIn("child exploded", child.error or "")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.run_id, results[0].run_id)
+
+    def test_observer_failure_does_not_break_fanout(self):
+        def broken_observer(child, res):
+            raise RuntimeError("observer down")
+
+        sched = ChildScheduler(
+            RecordingRunner(delay=0),
+            self.registry,
+            on_child_finished=broken_observer,
+        )
+        results = sched.spawn_many([SpawnTask(brief=f"t{i}") for i in range(3)])
+        self.assertEqual(len(results), 3)
+        self.assertTrue(all(r.ok for r in results))
+
+
 if __name__ == "__main__":
     unittest.main()

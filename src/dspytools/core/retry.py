@@ -177,6 +177,70 @@ def _is_retryable(
     return isinstance(exc, retryable)
 
 
+def _run_with_retry(
+    fn: Callable,
+    args: tuple,
+    kwargs: dict,
+    *,
+    max_retries: int,
+    base_delay: float,
+    max_delay: float,
+    backoff_factor: float,
+    types: tuple[type[BaseException], ...],
+) -> Any:
+    """Shared retry loop for the decorator and :func:`call_with_retry`."""
+    for attempt in range(max_retries + 1):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            if not _is_retryable(e, types) or attempt == max_retries:
+                raise
+            delay = _delay_for(attempt, base_delay, backoff_factor, max_delay, e)
+            log.warning(
+                "retry_attempt",
+                attempt=attempt + 1,
+                max_retries=max_retries,
+                delay=round(delay, 3),
+                error=type(e).__name__,
+            )
+            time.sleep(delay)
+    raise AssertionError("retry loop fell through")  # pragma: no cover
+
+
+def call_with_retry(
+    fn: Callable,
+    *args: Any,
+    max_retries: int = 3,
+    base_delay: float = 2.0,
+    max_delay: float = 60.0,
+    backoff_factor: float = 2.0,
+    retryable_exceptions: tuple | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Call ``fn`` with the shared retry taxonomy and exponential backoff.
+
+    Same policy as :func:`retry`, for call sites that cannot decorate:
+    retries transient failures, honours ``retry_after``, and re-raises
+    non-retryable or exhausted errors unchanged so the caller decides how to
+    degrade.
+    """
+    types = (
+        retryable_exceptions
+        if retryable_exceptions is not None
+        else _default_retryable_types()
+    )
+    return _run_with_retry(
+        fn,
+        args,
+        kwargs,
+        max_retries=max_retries,
+        base_delay=base_delay,
+        max_delay=max_delay,
+        backoff_factor=backoff_factor,
+        types=types,
+    )
+
+
 def retry(
     max_retries: int = 3,
     base_delay: float = 2.0,
@@ -210,31 +274,16 @@ def retry(
     def decorator(func: Callable) -> Callable:
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            last_exception = None
-
-            for attempt in range(max_retries + 1):
-                try:
-                    return func(*args, **kwargs)
-                except Exception as e:
-                    if not _is_retryable(e, types):
-                        raise
-                    last_exception = e
-                    if attempt == max_retries:
-                        raise
-
-                    delay = _delay_for(
-                        attempt, base_delay, backoff_factor, max_delay, e
-                    )
-                    log.warning(
-                        "retry_attempt",
-                        attempt=attempt + 1,
-                        max_retries=max_retries,
-                        delay=round(delay, 3),
-                        error=type(e).__name__,
-                    )
-                    time.sleep(delay)
-
-            raise last_exception  # type: ignore[misc]
+            return _run_with_retry(
+                func,
+                args,
+                kwargs,
+                max_retries=max_retries,
+                base_delay=base_delay,
+                max_delay=max_delay,
+                backoff_factor=backoff_factor,
+                types=types,
+            )
 
         return wrapper
 
