@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import dspy
-
+from dspytools.core._dspy import dspy
 from dspytools.prompts.loader import load_discord_adapter, load_prompt
 
-PROMPT_TEXT, PROMPT_ID, PROMPT_VERSION = load_prompt("ben-pa-react", "v1.0.0")
+PROMPT_TEXT, PROMPT_ID, PROMPT_VERSION = load_prompt("ben-pa-react", "v1.0.1")
 
 
 class PersonalAssistantSignature(dspy.Signature):

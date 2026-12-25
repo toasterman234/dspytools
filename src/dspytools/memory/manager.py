@@ -332,7 +332,7 @@ class _SQLiteFallback:
     def close(self) -> None:
         try:
             self._conn.close()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 - close is best-effort
             pass
 
 

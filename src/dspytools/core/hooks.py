@@ -18,10 +18,11 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, ClassVar, Self
 
 from dspytools.core.logging_config import get_logger
 
@@ -243,7 +244,7 @@ class HookScope:
         self.hooks = hooks
         self._token = None
 
-    def __enter__(self) -> HookScope:
+    def __enter__(self) -> Self:
         self._token = _ACTIVE.set(_ACTIVE.get() + self.hooks)
         return self
 
@@ -357,9 +358,8 @@ class EventRecorder(Hook):
             "data": _redact(event.data),
         }
         line = json.dumps(record, default=str)
-        with self._lock:
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(line + "\n")
+        with self._lock, self.path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
         return []
 
 
@@ -557,12 +557,12 @@ class OTelExporter(Hook):
     with a fake tracer; build a real one with ``make_otel_exporter``.
     """
 
-    _SPAN_KINDS = {
+    _SPAN_KINDS: ClassVar[dict] = {
         InvokeEnter: "invoke",
         LLMQueryEnter: "llm_query",
         ToolCallEnter: "tool_call",
     }
-    _END_KINDS = {
+    _END_KINDS: ClassVar[dict] = {
         InvokeExit: "invoke",
         LLMQueryComplete: "llm_query",
         ToolCallComplete: "tool_call",

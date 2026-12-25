@@ -70,18 +70,18 @@ def _tracker(fake: FakeMlflow) -> MLflowTracker:
 
 
 def _child(**overrides) -> ChildRun:
-    data = dict(
-        id="run_abc123",
-        parent_id="run_root",
-        role="scout",
-        brief="map the repo",
-        tools=("read",),
-        status="completed",
-        budget_usd=0.10,
-        spent_usd=0.02,
-        depth=1,
-        allow_writes=False,
-    )
+    data = {
+        "id": "run_abc123",
+        "parent_id": "run_root",
+        "role": "scout",
+        "brief": "map the repo",
+        "tools": ("read",),
+        "status": "completed",
+        "budget_usd": 0.10,
+        "spent_usd": 0.02,
+        "depth": 1,
+        "allow_writes": False,
+    }
     data.update(overrides)
     return ChildRun(**data)
 

@@ -28,24 +28,22 @@ class TestPromptLoader(unittest.TestCase):
     def test_loads_approved_ben_pa_react(self):
         text, prompt_id, version = load_prompt()
         self.assertEqual(prompt_id, "ben-pa-react")
-        self.assertEqual(version, "v1.0.0")
+        self.assertEqual(version, "v1.0.1")
         self.assertTrue(text.startswith("You are Ben's personal assistant."))
         self.assertIn("Never print, repeat, or send a secret", text)
         self.assertNotIn("prompt_id:", text)
         self.assertNotIn("<!-- discord-adapter -->", text)
         self.assertNotIn("Channel: Discord.", text)
         self.assertEqual(PROMPT_ID, "ben-pa-react")
-        self.assertEqual(PROMPT_VERSION, "v1.0.0")
+        self.assertEqual(PROMPT_VERSION, "v1.0.1")
         self.assertEqual(PROMPT_TEXT, text)
 
     def test_discord_adapter_text(self):
         adapter = load_discord_adapter()
-        self.assertEqual(
-            adapter,
-            'Channel: Discord. Keep the reply to 3 sentences or fewer unless Ben asks for detail. '
-            'End with one line: source: <what you used, or "none - unverified">. '
-            "Ping Ben only when it matters.",
-        )
+        self.assertIn("3 sentences or fewer", adapter)
+        self.assertIn("optional for casual chat or jokes", adapter)
+        self.assertNotIn("End with one line:", adapter)
+        self.assertEqual(load_prompt(version="v1.0.0")[2], "v1.0.0")
 
 
 class TestPersonalAssistantSignature(unittest.TestCase):
@@ -247,7 +245,7 @@ class TestAgentWiring(unittest.TestCase):
         self.assertIs(seen["signature"], PersonalAssistantSignature)
         self.assertEqual(seen["kwargs"]["question"], "what did we decide")
         self.assertIn("remembered fact", seen["kwargs"]["memory_context"])
-        self.assertIn("Prompt: ben-pa-react v1.0.0", result.output)
+        self.assertIn("Prompt: ben-pa-react v1.0.1", result.output)
         self.assertIn("mocked answer", result.output)
         self.assertEqual(saved["user_id"], "ben")
         self.assertIn("Q: what did we decide", saved["content"])

@@ -126,3 +126,5 @@ dspytools <group> <command> --help
 ## Child DOX Index
 
 No subdirectories — this directory contains only flat `.py` files and this `AGENTS.md`.
+
+Gateway contract: `gw-agent` scopes `core.parse_retry.parse_retry_context` inside the configured adapter context. Other agent names retain existing retry behavior. The Discord transport explicitly passes `--top-k 6 --max-iters 10`; the generic CLI top-k default remains 5.

@@ -28,7 +28,7 @@ def _split_frontmatter(raw: str) -> tuple[dict[str, str], str]:
 
 
 def load_prompt(
-    prompt_id: str = "ben-pa-react", version: str = "v1.0.0"
+    prompt_id: str = "ben-pa-react", version: str = "v1.0.1"
 ) -> tuple[str, str, str]:
     """Return (text, prompt_id, version) for a versioned prompt file.
 
@@ -44,7 +44,7 @@ def load_prompt(
 
 
 def load_discord_adapter(
-    prompt_id: str = "ben-pa-react", version: str = "v1.0.0"
+    prompt_id: str = "ben-pa-react", version: str = "v1.0.1"
 ) -> str:
     """Return the Discord channel adapter text stored with the prompt."""
     path = _PROMPTS_DIR / prompt_id / f"{version}.md"

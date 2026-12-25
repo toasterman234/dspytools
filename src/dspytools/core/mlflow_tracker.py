@@ -261,7 +261,7 @@ class MLflowTracker:
         """
         self._ensure_initialized()
         if self._disabled:
-            return None
+            return
         self.mlflow.log_feedback(
             trace_id=trace_id,
             name=name,

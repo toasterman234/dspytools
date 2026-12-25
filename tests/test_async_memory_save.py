@@ -5,13 +5,12 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tests.test_ben_pa_react import _ReActPatch
 from dspytools.memory.manager import MemoryManager, _SQLiteFallback, get_memory_manager
+from tests.test_ben_pa_react import _ReActPatch
 
 
 class _CountingEmbedder:
@@ -138,7 +137,6 @@ class TestAgentAsyncFlag(unittest.TestCase):
 
 class TestDetachedBackfillProcess(unittest.TestCase):
     def test_detached_process_embeds_sqlite_memory_and_exits(self):
-        from dspytools.commands import agent as agent_module
 
         tmp = tempfile.TemporaryDirectory(prefix="async-proc-")
         self.addCleanup(tmp.cleanup)
@@ -174,6 +172,7 @@ class TestDetachedBackfillProcess(unittest.TestCase):
         )
         proc = subprocess.run(
             [sys.executable, "-c", code, added["id"], str(db)],
+            check=False,
             env=env,
             capture_output=True,
             text=True,

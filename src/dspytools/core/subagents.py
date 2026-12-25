@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any
 
 from dspytools.core.child_runs import ChildRun, ChildRunRegistry
 from dspytools.core.hooks import (
@@ -306,8 +307,7 @@ class ChildScheduler:
                 pool.submit(self._run_one, i, task, runs[i]): i
                 for i, task in enumerate(tasks)
             }
-            for future in futures:
-                i = futures[future]
+            for future, i in futures.items():
                 results[i] = future.result()
         done = [r for r in results if r is not None]
         _log.info(

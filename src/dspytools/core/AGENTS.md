@@ -14,7 +14,7 @@ This doc owns all files directly in `src/dspytools/core/` and their contracts. T
 
 ## Local Contracts
 
-### File index (24 source files)
+### File index
 
 | File | Role |
 |------|------|
@@ -38,6 +38,7 @@ This doc owns all files directly in `src/dspytools/core/` and their contracts. T
 | `metrics.py` | Shared DSPy metric factories (SSOT) |
 | `cost_tracker.py` | Real token accounting (`Prediction.get_lm_usage()` / `lm.history`) plus `PRICING`-based cost estimates |
 | `sprt_mojo_bridge.py` | Mojo-accelerated SPRT bridge |
+| `parse_retry.py` | Gateway-only synchronous adapter-boundary retry: one retry on AdapterParseError with cache bypass, no tool replay or global adapter mutation |
 | `retry.py` | DSPy-aligned auto-retry with exponential backoff and `retry_after` hints |
 | `dspy_modules.py` | Quality scoring and diagnostic DSPy module definitions |
 | `errors.py` | Typed exception hierarchy |
@@ -299,3 +300,5 @@ This doc owns all files directly in `src/dspytools/core/` and their contracts. T
 ## Child DOX Index
 
 Core owns no subdirectories and has no child AGENTS.md files. All contracts are documented here.
+
+Gateway parse recovery is a separate opt-in structured-output policy, not the transport retry taxonomy. `parse_retry_context()` retries only AdapterParseError once per adapter call; context-window/auth/billing/config errors still propagate immediately. Verify with `pytest tests/test_discord_harness.py -q`.

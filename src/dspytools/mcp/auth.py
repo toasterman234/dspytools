@@ -19,9 +19,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from dspytools.config.settings import config_dir
 from dspytools.core._io import read_json, write_json
@@ -135,7 +136,7 @@ def urllib_form(url: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 def _open_json(req: urllib.request.Request) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - https urls
+        with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as err:
         body = err.read() or b"{}"
@@ -166,7 +167,7 @@ def post_form(url: str, payload: dict[str, Any]) -> dict[str, Any]:
 def discover(mcp_url: str = DEFAULT_MCP_URL, get: JsonGet = get_json) -> dict[str, Any]:
     """Discover authorization-server metadata for an MCP endpoint URL."""
     base = mcp_url.split("?")[0].rstrip("/")
-    root = base[: -len("/mcp")] if base.endswith("/mcp") else base
+    root = base.removesuffix("/mcp")
     resource = get(f"{root}/.well-known/oauth-protected-resource/mcp")
     servers = resource.get("authorization_servers") or []
     if not servers:
@@ -341,7 +342,7 @@ def resolve_headers(
     for key, value in (headers or {}).items():
         missing: list[str] = []
 
-        def _sub(match: re.Match[str]) -> str:
+        def _sub(match: re.Match[str], missing: list[str] = missing) -> str:
             name = match.group(1)
             if name == "EXECUTOR_TOKEN" and stored is not None:
                 return stored.access_token

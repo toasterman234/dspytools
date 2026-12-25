@@ -410,7 +410,7 @@ def _spawn_memory_backfill(memory_id: str) -> None:
     log_path = config_dir() / "memory" / "backfill.log"
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log = open(log_path, "ab")
+        log = open(log_path, "ab")  # noqa: SIM115 - closed in finally after Popen
     except OSError:
         log = subprocess.DEVNULL
     try:
@@ -729,7 +729,9 @@ def agent_run(
     )
 
     try:
-        with _parallel_tools_context(parallel_tools):
+        from dspytools.core.parse_retry import parse_retry_context
+
+        with _parallel_tools_context(parallel_tools), parse_retry_context(name == "gw-agent"):
             result = agent(question=question, memory_context=memory_ctx)
     except _agent_errors() as err:
         if subagents:
@@ -766,7 +768,7 @@ def agent_run(
         )
         if async_memory_save and captured.get("id") and captured.get("embedded") is False:
             _spawn_memory_backfill(str(captured["id"]))
-    except Exception as err:  # memory is best-effort; never fail the command
+    except Exception as err:  # noqa: BLE001 - memory capture is best-effort
         click.echo(f"  Memory capture failed: {err}", err=True)
     else:
         if captured.get("embedded") is False and not async_memory_save:
