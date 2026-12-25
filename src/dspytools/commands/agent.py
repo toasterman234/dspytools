@@ -397,6 +397,36 @@ def _memory_question(question: str) -> str:
     return cleaned or question
 
 
+def _spawn_memory_backfill(memory_id: str) -> None:
+    # Embed one saved memory in a detached process that outlives this CLI.
+    # agent run is a short-lived subprocess, so a thread would die with it.
+    # The child gets its own session and no inherited stdio, so a caller that
+    # captures our stdout (the Discord bot) sees EOF as soon as we exit.
+    import subprocess
+    import sys
+
+    from dspytools.config.settings import config_dir
+
+    log_path = config_dir() / "memory" / "backfill.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log = open(log_path, "ab")
+    except OSError:
+        log = subprocess.DEVNULL
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "dspytools.memory.backfill", memory_id],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        if log is not subprocess.DEVNULL:
+            log.close()
+
+
 def _echo_react_trajectory(result) -> None:
     """Print ReAct tool calls, inputs, and outputs after the answer block."""
     history = getattr(result, "history", None)
@@ -506,6 +536,15 @@ def _echo_react_trajectory(result) -> None:
         "--child-tool (recorded on every child run)"
     ),
 )
+@click.option(
+    "--async-memory-save",
+    is_flag=True,
+    default=False,
+    help=(
+        "Store the run memory immediately without embedding, then embed it in a "
+        "detached background process so the command exits without waiting on the embedder"
+    ),
+)
 def agent_run(
     name: str,
     question: str,
@@ -522,6 +561,7 @@ def agent_run(
     trajectory: bool,
     otel_endpoint: str | None,
     allow_child_writes: bool,
+    async_memory_save: bool,
 ):
     """Run an agent with a question.
 
@@ -722,11 +762,14 @@ def agent_run(
             user_id=os.environ.get("DSPYTOOLS_MEMORY_USER", "ben"),
             agent_id=name,
             metadata={"kind": "agent-run", "agent": name, "termination": termination},
+            **({"embed": False} if async_memory_save else {}),
         )
+        if async_memory_save and captured.get("id") and captured.get("embedded") is False:
+            _spawn_memory_backfill(str(captured["id"]))
     except Exception as err:  # memory is best-effort; never fail the command
         click.echo(f"  Memory capture failed: {err}", err=True)
     else:
-        if captured.get("embedded") is False:
+        if captured.get("embedded") is False and not async_memory_save:
             click.echo(
                 "  Memory captured without embedding (embedder unavailable) - "
                 "graph search still finds it and it re-embeds on the next add",

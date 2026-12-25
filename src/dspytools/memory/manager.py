@@ -532,9 +532,15 @@ class MemoryManager:
         agent_id: str | None = None,
         run_id: str | None = None,
         metadata: dict | None = None,
+        embed: bool = True,
     ) -> dict:
-        """Add a memory with deduplication, entity extraction, and embedding."""
-        return self._add_single(content, user_id, agent_id, run_id, metadata)
+        """Add a memory with deduplication, entity extraction, and embedding.
+
+        embed=False stores the memory immediately without calling the
+        embedder (the node is left unembedded for a later embed_memory
+        backfill). Default True keeps the synchronous behavior.
+        """
+        return self._add_single(content, user_id, agent_id, run_id, metadata, embed=embed)
 
     def add_batch(
         self,
@@ -565,6 +571,7 @@ class MemoryManager:
         agent_id: str | None,
         run_id: str | None,
         metadata: dict | None,
+        embed: bool = True,
     ) -> dict:
         """Internal single-memory add with dedup + entity + vector."""
         self._ensure_init()
@@ -584,7 +591,7 @@ class MemoryManager:
         if dedup.result_set:
             memory_id, needs_embedding = dedup.result_set[0][0], dedup.result_set[0][1]
             embedded = not needs_embedding
-            if needs_embedding:
+            if needs_embedding and embed:
                 # Heal a duplicate stored while the embedder was down.
                 vec = self._embed(content)
                 if vec is not None:
@@ -602,7 +609,7 @@ class MemoryManager:
         now = time.time()
 
         # Create Memory node with embedding via vecf32()
-        vec = self._embed(content)
+        vec = self._embed(content) if embed else None
         if vec is not None:
             self._backfill_pending()
             self._graph.query(
@@ -626,7 +633,8 @@ class MemoryManager:
                 },
             )
         else:
-            self._remember_pending(memory_id, content)
+            if embed:
+                self._remember_pending(memory_id, content)
             self._graph.query(
                 """CREATE (m:Memory {
                     id: $id, content: $content, hash: $hash,
@@ -681,6 +689,47 @@ class MemoryManager:
             "entities": [e[0] for e in entities],
             "tags": tags,
         }
+
+    def embed_memory(self, memory_id: str) -> bool:
+        """Compute and attach the embedding for one stored memory.
+
+        Used by the detached backfill process after an embed=False add.
+        Returns True when the memory has an embedding afterwards.
+        """
+        self._ensure_init()
+        if self._sqlite is not None and self._graph is None:
+            row = self._sqlite._conn.execute(
+                "SELECT content, embedding FROM memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            if row[1]:
+                return True
+            vec = self._embed(row[0])
+            if vec is None:
+                return False
+            self._sqlite._conn.execute(
+                "UPDATE memories SET embedding = ? WHERE id = ?",
+                (json.dumps(vec), memory_id),
+            )
+            self._sqlite._conn.commit()
+            return True
+        if self._graph is None:
+            raise ServiceUnavailableError("memory", "FalkorDB not initialized")
+        result = self._graph.query(
+            "MATCH (m:Memory {id: $id}) RETURN m.content, m.embedding IS NOT NULL",
+            {"id": memory_id},
+        )
+        if not result.result_set:
+            return False
+        content, has_embedding = result.result_set[0][0], result.result_set[0][1]
+        if has_embedding:
+            return True
+        vec = self._embed(content)
+        if vec is None:
+            return False
+        self._store_embedding(memory_id, vec)
+        return True
 
     def search(
         self,
