@@ -20,17 +20,23 @@ from __future__ import annotations
 import fnmatch
 import functools
 import io
+import ipaddress
 import json
 import json as _j
 import pathlib
+import socket
 import subprocess as _sp
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import nullcontext
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1413,6 +1419,589 @@ def tool_holdout_status() -> str:
     return json.dumps(gate.stats, indent=2)
 
 
+# ── URL / X post readers ──────────────────────────────────────────────────
+# Read-only fetch tools. Every failure returns a structured payload that names
+# what failed and what was tried; missing content is never invented (R05).
+
+_READER_UA = "Mozilla/5.0 (compatible; dspytools-read-url/1.0)"
+_READER_DEFAULT_TIMEOUT = 15.0
+_READER_DEFAULT_MAX_BYTES = 2_000_000
+_READER_DEFAULT_MAX_CHARS = 20_000
+_READER_MIN_TEXT = 40  # fewer extracted chars than this counts as empty/JS shell
+_JINA_PREFIX = "https://r.jina.ai/"
+_X_OEMBED = "https://publish.twitter.com/oembed"
+_X_HOSTS = {
+    "x.com",
+    "www.x.com",
+    "mobile.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+    "m.twitter.com",
+}
+_X_CONNECTOR_HINT = (
+    "Public fetch paths failed. If the Executor gateway is connected, read the "
+    "post through the Executor X connector instead of scraping: call the "
+    "read-only X tool getPostsById with the post id (via the gateway 'call' "
+    "tool, path tools.x.getPostsById). Do not guess the post text."
+)
+
+
+class _ReaderBlocked(Exception):
+    """Raised when a URL (or a redirect target) fails the safety check."""
+
+
+def _reader_ip_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _reader_check_url(url: str, *, resolve: bool = True) -> str | None:
+    """Return a rejection reason, or None when the URL is safe to fetch."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError as e:
+        return f"invalid URL: {e}"
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return f"scheme '{scheme or '(none)'}' is not allowed; only http and https"
+    if parts.username is not None or parts.password is not None:
+        return "URLs with embedded credentials are not allowed"
+    host = parts.hostname
+    if not host:
+        return "URL has no host"
+    host = host.rstrip(".").lower()
+    if host == "localhost" or host.endswith((".localhost", ".local")):
+        return f"host '{host}' is local and not allowed"
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if _reader_ip_blocked(literal):
+            return f"address '{host}' is private, loopback, or link-local"
+        return None
+    if not resolve:
+        return None
+    try:
+        infos = socket.getaddrinfo(
+            host, parts.port or (443 if scheme == "https" else 80)
+        )
+    except (socket.gaierror, UnicodeError, OSError) as e:
+        return f"DNS lookup failed for '{host}': {e}"
+    for info in infos:
+        addr = str(info[4][0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _reader_ip_blocked(ip):
+            return (
+                f"host '{host}' resolves to a private, loopback, or link-local address"
+            )
+    return None
+
+
+class _ReaderRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to URLs that pass the same safety check."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        reason = _reader_check_url(newurl)
+        if reason:
+            raise _ReaderBlocked(f"redirect to {newurl} blocked: {reason}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _reader_decode(body: bytes, encoding: str, charset: str | None) -> str:
+    enc = (encoding or "").lower()
+    try:
+        if enc == "gzip":
+            body = zlib.decompress(body, 16 + zlib.MAX_WBITS)
+        elif enc == "deflate":
+            try:
+                body = zlib.decompress(body)
+            except zlib.error:
+                body = zlib.decompress(body, -zlib.MAX_WBITS)
+    except zlib.error:
+        pass
+    return body.decode(charset or "utf-8", errors="replace")
+
+
+def _reader_http_get(url: str, timeout: float, max_bytes: int) -> dict[str, Any]:
+    """GET one URL. Never raises; HTTP error statuses are returned, not raised."""
+    result: dict[str, Any] = {
+        "status_code": None,
+        "final_url": url,
+        "content_type": "",
+        "text": "",
+        "truncated": False,
+        "error": None,
+    }
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _READER_UA,
+            "Accept": "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5",
+            "Accept-Encoding": "gzip, deflate",
+        },
+        method="GET",
+    )
+    opener = urllib.request.build_opener(_ReaderRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes + 1)
+            result["status_code"] = getattr(resp, "status", None) or resp.getcode()
+            result["final_url"] = resp.geturl() or url
+            headers = resp.headers
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read(max_bytes + 1)
+        except Exception:  # noqa: BLE001
+            raw = b""
+        result["status_code"] = e.code
+        result["final_url"] = e.geturl() or url
+        headers = e.headers
+        result["error"] = f"HTTP {e.code}"
+    except _ReaderBlocked as e:
+        result["error"] = str(e)
+        return result
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, _ReaderBlocked):
+            result["error"] = str(reason)
+        else:
+            result["error"] = f"{type(e).__name__}: {reason}"
+        return result
+    result["truncated"] = len(raw) > max_bytes
+    raw = raw[:max_bytes]
+    ctype = headers.get("Content-Type", "") if headers is not None else ""
+    result["content_type"] = ctype
+    charset = None
+    if "charset=" in ctype.lower():
+        charset = (
+            ctype.lower().split("charset=", 1)[1].split(";")[0].strip().strip('"')
+            or None
+        )
+        try:
+            b"".decode(charset)  # validate codec name via empty decode
+        except LookupError:
+            charset = None
+    encoding = headers.get("Content-Encoding", "") if headers is not None else ""
+    result["text"] = _reader_decode(raw, encoding, charset)
+    return result
+
+
+class _ReaderHTMLText(HTMLParser):
+    _SKIP = frozenset(
+        {"script", "style", "noscript", "template", "svg", "iframe", "canvas"}
+    )
+    _BLOCK = frozenset(
+        {
+            "p",
+            "div",
+            "br",
+            "li",
+            "ul",
+            "ol",
+            "tr",
+            "table",
+            "section",
+            "article",
+            "header",
+            "footer",
+            "blockquote",
+            "pre",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "hr",
+            "main",
+            "aside",
+            "nav",
+            "figure",
+            "figcaption",
+            "dd",
+            "dt",
+        }
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.title_parts: list[str] = []
+        self.scripts = 0
+        self._skip_depth = 0
+        self._in_title = False
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag == "script":
+            self.scripts += 1
+        if tag == "title":
+            self._in_title = True
+        if tag in self._SKIP:
+            self._skip_depth += 1
+        elif tag in self._BLOCK:
+            self.parts.append("\n")
+        elif tag in ("td", "th"):
+            self.parts.append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list) -> None:
+        if tag in self._BLOCK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "title":
+            self._in_title = False
+        if tag in self._SKIP and self._skip_depth:
+            self._skip_depth -= 1
+        elif tag in self._BLOCK:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+            return
+        if self._skip_depth:
+            return
+        self.parts.append(data)
+
+
+def _reader_collapse(text: str) -> str:
+    lines = [" ".join(line.split()) for line in text.replace("\r", "").split("\n")]
+    out: list[str] = []
+    for line in lines:
+        if line or (out and out[-1]):
+            out.append(line)
+    return "\n".join(out).strip()
+
+
+def _reader_html_to_text(html_text: str) -> tuple[str, str, int]:
+    """Return (plain text, title, script count)."""
+    parser = _ReaderHTMLText()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception as e:  # noqa: BLE001 — malformed HTML: keep whatever was parsed
+        _log.debug("read_url html parse stopped early: %s", e)
+    title = " ".join("".join(parser.title_parts).split())
+    return _reader_collapse("".join(parser.parts)), title, parser.scripts
+
+
+def _reader_looks_like_html(text: str, content_type: str) -> bool:
+    ct = content_type.lower()
+    if "html" in ct:
+        return True
+    if ct.startswith("text/") or "json" in ct or "xml" in ct:
+        return False
+    head = text[:2000].lower()
+    return "<html" in head or "<!doctype html" in head or "<body" in head
+
+
+def _reader_clamp(value: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if v != v:  # noqa: PLR0124 — NaN check
+        return default
+    return max(lo, min(hi, v))
+
+
+def _reader_json(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, indent=2, ensure_ascii=False, default=str)
+
+
+def _read_url_impl(
+    url: str,
+    timeout: float = _READER_DEFAULT_TIMEOUT,
+    max_chars: int = _READER_DEFAULT_MAX_CHARS,
+    max_bytes: int = _READER_DEFAULT_MAX_BYTES,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": False,
+        "url": url,
+        "final_url": None,
+        "method": None,
+        "status_code": None,
+        "title": None,
+        "content": "",
+        "truncated": False,
+        "error": None,
+        "tried": [],
+    }
+    if not isinstance(url, str) or not url.strip():
+        out["error"] = "url is required and must be a non-empty string"
+        out["tried"].append("validate url -> rejected: empty")
+        return out
+    url = url.strip()
+    out["url"] = url
+    timeout = _reader_clamp(timeout, _READER_DEFAULT_TIMEOUT, 1.0, 60.0)
+    max_chars_i = int(_reader_clamp(max_chars, _READER_DEFAULT_MAX_CHARS, 200, 200_000))
+    max_bytes_i = int(
+        _reader_clamp(max_bytes, _READER_DEFAULT_MAX_BYTES, 1024, 10_000_000)
+    )
+
+    reason = _reader_check_url(url)
+    if reason:
+        out["error"] = f"rejected URL: {reason}"
+        out["tried"].append(f"validate url -> rejected: {reason}")
+        return out
+    out["tried"].append("validate url -> ok")
+
+    failures: list[str] = []
+
+    def attempt(method: str, target: str, expect_reader_text: bool) -> bool:
+        res = _reader_http_get(target, timeout, max_bytes_i)
+        status = res["status_code"]
+        label = f"{method} GET {target}"
+        if res["error"] and status is None:
+            out["tried"].append(f"{label} -> failed: {res['error']}")
+            failures.append(f"{method}: {res['error']}")
+            return False
+        if status is None or status >= 400:
+            out["tried"].append(f"{label} -> HTTP {status}")
+            failures.append(f"{method}: HTTP {status}")
+            out["status_code"] = status
+            return False
+        text = res["text"]
+        title = None
+        if expect_reader_text and not _reader_looks_like_html(
+            text, res["content_type"]
+        ):
+            content = _reader_collapse(text)
+            for line in content.split("\n"):
+                if line.lower().startswith("title:"):
+                    title = line.split(":", 1)[1].strip() or None
+                    break
+            scripts = 0
+        elif _reader_looks_like_html(text, res["content_type"]):
+            content, title, scripts = _reader_html_to_text(text)
+        else:
+            content, scripts = _reader_collapse(text), 0
+        if not content or (scripts and len(content) < _READER_MIN_TEXT):
+            why = (
+                "empty response"
+                if not content
+                else "JS shell (scripts, almost no readable text)"
+            )
+            out["tried"].append(f"{label} -> HTTP {status}, {why}")
+            failures.append(f"{method}: {why}")
+            out["status_code"] = status
+            return False
+        truncated = bool(res["truncated"]) or len(content) > max_chars_i
+        out.update(
+            {
+                "ok": True,
+                "final_url": res["final_url"],
+                "method": method,
+                "status_code": status,
+                "title": title,
+                "content": content[:max_chars_i],
+                "truncated": truncated,
+                "error": None,
+            }
+        )
+        out["tried"].append(f"{label} -> HTTP {status}, {len(content)} chars extracted")
+        return True
+
+    if attempt("direct", url, expect_reader_text=False):
+        return out
+    jina_url = _JINA_PREFIX + url
+    if attempt("r.jina.ai", jina_url, expect_reader_text=True):
+        return out
+    out["content"] = ""
+    out["error"] = (
+        "could not read URL; all fetch paths failed (" + "; ".join(failures) + "). "
+        "No content was retrieved, so none is reported."
+    )
+    return out
+
+
+def tool_read_url(
+    url: str,
+    timeout: float = _READER_DEFAULT_TIMEOUT,
+    max_chars: int = _READER_DEFAULT_MAX_CHARS,
+) -> str:
+    """Read a public http/https URL and return its text as structured JSON.
+
+    Tries a direct GET first (HTML is reduced to plain text with the stdlib
+    html.parser), then falls back to the r.jina.ai reader on 403/429/errors,
+    empty bodies, or JS-only shells. Rejects non-http schemes and
+    local/private/link-local targets. On failure returns ok=false with the
+    list of attempts; it never fabricates content.
+    """
+    try:
+        return _reader_json(_read_url_impl(url, timeout=timeout, max_chars=max_chars))
+    except Exception as e:  # noqa: BLE001 — report in-band, never crash dispatch
+        return _reader_json(
+            {
+                "ok": False,
+                "url": url,
+                "final_url": None,
+                "method": None,
+                "status_code": None,
+                "title": None,
+                "content": "",
+                "truncated": False,
+                "error": f"internal reader error: {type(e).__name__}: {e}",
+                "tried": [],
+            }
+        )
+
+
+def _x_post_normalize(url_or_id: Any) -> tuple[str | None, str | None, str | None]:
+    """Return (post_id, canonical_url, error)."""
+    if isinstance(url_or_id, int) and not isinstance(url_or_id, bool):
+        url_or_id = str(url_or_id)
+    if not isinstance(url_or_id, str) or not url_or_id.strip():
+        return (
+            None,
+            None,
+            "url_or_id is required (an X/Twitter status URL or numeric post id)",
+        )
+    s = url_or_id.strip()
+    if s.isdigit():
+        return s, f"https://x.com/i/status/{s}", None
+    if "://" not in s:
+        s = "https://" + s
+    try:
+        parts = urllib.parse.urlsplit(s)
+    except ValueError as e:
+        return None, None, f"invalid URL: {e}"
+    if parts.scheme.lower() not in ("http", "https"):
+        return None, None, f"scheme '{parts.scheme}' is not allowed"
+    host = (parts.hostname or "").lower()
+    if host not in _X_HOSTS:
+        return None, None, f"host '{host}' is not an X/Twitter host"
+    segs = [seg for seg in parts.path.split("/") if seg]
+    post_id = None
+    for i, seg in enumerate(segs[:-1]):
+        if seg in ("status", "statuses") and segs[i + 1].isdigit():
+            post_id = segs[i + 1]
+            break
+    if post_id is None:
+        return None, None, "no numeric status id found in the URL"
+    return post_id, f"https://x.com/i/status/{post_id}", None
+
+
+def tool_read_x_post(url_or_id: str, timeout: float = _READER_DEFAULT_TIMEOUT) -> str:
+    """Read a public X/Twitter post by status URL or numeric id.
+
+    Tries the public oEmbed endpoint (publish.twitter.com) first, then falls
+    back to tool_read_url (direct GET, then r.jina.ai). If every path fails,
+    returns ok=false with what was tried and a connector_hint pointing at the
+    Executor X connector. Never fabricates post content.
+    """
+    out: dict[str, Any] = {
+        "ok": False,
+        "post_id": None,
+        "url": None,
+        "author": None,
+        "content": "",
+        "method": None,
+        "tried": [],
+        "error": None,
+        "connector_hint": None,
+    }
+    try:
+        post_id, canonical, err = _x_post_normalize(url_or_id)
+        if err:
+            out["error"] = f"rejected input: {err}"
+            out["tried"].append(f"normalize -> rejected: {err}")
+            return _reader_json(out)
+        out["post_id"] = post_id
+        out["url"] = canonical
+        out["tried"].append(f"normalize -> post_id {post_id}")
+        timeout = _reader_clamp(timeout, _READER_DEFAULT_TIMEOUT, 1.0, 60.0)
+        failures: list[str] = []
+
+        oembed_url = (
+            _X_OEMBED
+            + "?"
+            + urllib.parse.urlencode(
+                {"url": canonical, "omit_script": "true", "dnt": "true"}
+            )
+        )
+        res = _reader_http_get(oembed_url, timeout, 1_000_000)
+        status = res["status_code"]
+        label = f"oembed GET {_X_OEMBED}"
+        if res["error"] and status is None:
+            out["tried"].append(f"{label} -> failed: {res['error']}")
+            failures.append(f"oembed: {res['error']}")
+        elif status is None or status >= 400:
+            out["tried"].append(f"{label} -> HTTP {status}")
+            failures.append(f"oembed: HTTP {status}")
+        else:
+            try:
+                data = json.loads(res["text"])
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                out["tried"].append(f"{label} -> HTTP {status}, response was not JSON")
+                failures.append("oembed: response was not JSON")
+            else:
+                text, _, _ = _reader_html_to_text(str(data.get("html") or ""))
+                author = data.get("author_name") or None
+                if len(text) < 1:
+                    out["tried"].append(
+                        f"{label} -> HTTP {status}, no post text in oEmbed html"
+                    )
+                    failures.append("oembed: no post text")
+                else:
+                    out["tried"].append(f"{label} -> HTTP {status}, post text parsed")
+                    out.update(
+                        {
+                            "ok": True,
+                            "author": author,
+                            "author_url": data.get("author_url"),
+                            "content": text,
+                            "method": "oembed",
+                        }
+                    )
+                    return _reader_json(out)
+
+        page = _read_url_impl(canonical or "", timeout=timeout)
+        for t in page["tried"]:
+            out["tried"].append(f"read_url: {t}")
+        if page["ok"] and page["content"]:
+            out.update(
+                {
+                    "ok": True,
+                    "content": page["content"],
+                    "method": f"read_url/{page['method']}",
+                }
+            )
+            return _reader_json(out)
+        failures.append(f"read_url: {page['error']}")
+        out["content"] = ""
+        out["error"] = (
+            "could not read X post; all fetch paths failed ("
+            + "; ".join(failures)
+            + "). "
+            "The post may be deleted, private, login-walled, or blocked. "
+            "No content was retrieved, so none is reported."
+        )
+        out["connector_hint"] = _X_CONNECTOR_HINT
+        return _reader_json(out)
+    except Exception as e:  # noqa: BLE001
+        out["ok"] = False
+        out["content"] = ""
+        out["error"] = f"internal reader error: {type(e).__name__}: {e}"
+        out["connector_hint"] = _X_CONNECTOR_HINT
+        return _reader_json(out)
+
+
 _EXTRA_TOOLS = {
     "list_optimizers": {
         "description": (
@@ -1981,6 +2570,75 @@ _EXTRA_TOOLS = {
             "openWorldHint": False,
         },
         "handler": tool_analysis_cache_invalidate,
+    },
+    "read_url": {
+        "description": (
+            "Read a public http/https URL and return its text. Direct GET first "
+            "(HTML reduced to plain text), falling back to the r.jina.ai reader "
+            "on 403/429/errors, empty pages, or JS-only shells. Rejects non-http "
+            "schemes and local/private/link-local addresses. Returns JSON with "
+            "ok, url, final_url, method, status_code, title, content, truncated, "
+            "error, tried; ok=false names what failed and never invents content"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "URL to read (http or https only)",
+                },
+                "timeout": {
+                    "type": "number",
+                    "default": 15,
+                    "description": "Per-request timeout in seconds (1-60)",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "default": 20000,
+                    "description": "Maximum characters of content to return",
+                },
+            },
+            "required": ["url"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+        "handler": tool_read_url,
+    },
+    "read_x_post": {
+        "description": (
+            "Read a public X/Twitter post by status URL or numeric post id. "
+            "Tries the public oEmbed endpoint (publish.twitter.com) first, then "
+            "falls back to read_url (direct GET, then r.jina.ai). Returns JSON "
+            "with ok, post_id, url, author, content, method, tried, error, "
+            "connector_hint; if every path is blocked, ok=false and "
+            "connector_hint points to the Executor X connector"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url_or_id": {
+                    "type": "string",
+                    "description": "X/Twitter status URL (x.com or twitter.com) or numeric post id",
+                },
+                "timeout": {
+                    "type": "number",
+                    "default": 15,
+                    "description": "Per-request timeout in seconds (1-60)",
+                },
+            },
+            "required": ["url_or_id"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+        "handler": tool_read_x_post,
     },
 }
 
