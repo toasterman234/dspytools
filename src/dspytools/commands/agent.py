@@ -383,6 +383,42 @@ def agent_list():
         click.echo("  No agents configured")
 
 
+
+def _memory_question(question: str) -> str:
+    """Store the current user message, not the Discord instruction/history wrapper."""
+    start = "[CURRENT MESSAGE FROM BEN]"
+    end = "[END CURRENT MESSAGE]"
+    if start not in question:
+        return question
+    chunk = question.split(start, 1)[1]
+    if end in chunk:
+        chunk = chunk.split(end, 1)[0]
+    cleaned = chunk.strip()
+    return cleaned or question
+
+
+def _echo_react_trajectory(result) -> None:
+    """Print ReAct tool calls, inputs, and outputs after the answer block."""
+    history = getattr(result, "history", None)
+    messages = getattr(history, "messages", None) or []
+    click.echo("  Trajectory:")
+    if not messages:
+        click.echo("    (no tool turns recorded)")
+        return
+    for i, event in enumerate(messages, start=1):
+        if not isinstance(event, dict):
+            click.echo(f"    turn {i}: {event}")
+            continue
+        thought = event.get("next_thought")
+        if thought:
+            click.echo(f"    turn {i} thought: {str(thought).replace(chr(10), ' ')[:500]}")
+        calls = event.get("tool_calls")
+        if calls is None:
+            continue
+        dumped = calls.model_dump() if hasattr(calls, "model_dump") else calls
+        click.echo(f"    turn {i} tools: {dumped}")
+
+
 @agent_cmd.command(name="run", cls=LLMCommand)
 @click.argument("name")
 @click.argument("question")
@@ -673,6 +709,8 @@ def agent_run(
     else:
         click.echo(f"\n  Answer: {answer}")
     click.echo(f"  Termination: {termination}   Turns: {turns}")
+    if trajectory or show_tools:
+        _echo_react_trajectory(result)
     # Best-effort memory capture: persist the run so future agent runs can recall it.
     import os
 
@@ -680,7 +718,7 @@ def agent_run(
 
     try:
         captured = get_memory_manager().add(
-            content=f"agent run [{name}] Q: {question} -> {answer or '(no answer)'} (termination={termination}, turns={turns})",
+            content=f"agent run [{name}] Q: {_memory_question(question)} -> {answer or '(no answer)'} (termination={termination}, turns={turns})",
             user_id=os.environ.get("DSPYTOOLS_MEMORY_USER", "ben"),
             agent_id=name,
             metadata={"kind": "agent-run", "agent": name, "termination": termination},

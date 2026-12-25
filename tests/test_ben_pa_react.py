@@ -301,3 +301,20 @@ class TestAgentWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDiscordMemoryQuestion(unittest.TestCase):
+    def test_strips_instruction_and_history_wrapper(self):
+        from dspytools.commands.agent import _memory_question
+
+        wrapped = (
+            "Channel: Discord. Keep the reply short.\n\n"
+            "Prior chat context:\nFrozo915: Add to task board\n\n"
+            "[CURRENT MESSAGE FROM BEN]\nAye boy wake yo ass up\n[END CURRENT MESSAGE]"
+        )
+        self.assertEqual(_memory_question(wrapped), "Aye boy wake yo ass up")
+
+    def test_leaves_plain_question_unchanged(self):
+        from dspytools.commands.agent import _memory_question
+
+        self.assertEqual(_memory_question("yo wake up"), "yo wake up")
