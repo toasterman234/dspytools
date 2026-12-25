@@ -622,7 +622,26 @@ def agent_run(
         if record_events:
             click.echo(f"  Child events: {events_path}")
 
-    agent = dspy.ReAct("question -> answer", tools=selected, max_iters=max_iters)
+    # Recall past context before the ReAct loop. Memory is best-effort:
+    # an empty or broken store must never crash agent run.
+    from dspytools.memory.manager import retrieve_context
+    from dspytools.prompts import PROMPT_ID, PROMPT_VERSION, PersonalAssistantSignature
+
+    try:
+        memory_ctx = retrieve_context(question, agent_id=None, limit=5)
+    except Exception:  # noqa: BLE001 - recall is best-effort
+        memory_ctx = ""
+
+    click.echo(f"  Prompt: {PROMPT_ID} {PROMPT_VERSION}")
+    try:
+        import mlflow
+
+        if mlflow.active_run() is not None:
+            mlflow.set_tags({"prompt_id": PROMPT_ID, "prompt_version": PROMPT_VERSION})
+    except Exception:  # noqa: BLE001, S110 - tagging is best-effort
+        pass
+
+    agent = dspy.ReAct(PersonalAssistantSignature, tools=selected, max_iters=max_iters)
 
     click.echo("  Running agent...")
     # A failed forced submit raises (AdapterParseError, ContextWindowExceededError)
@@ -635,7 +654,7 @@ def agent_run(
 
     try:
         with _parallel_tools_context(parallel_tools):
-            result = agent(question=question)
+            result = agent(question=question, memory_context=memory_ctx)
     except _agent_errors() as err:
         if subagents:
             registry.update(root.id, status="failed", error=str(err)[:500])
